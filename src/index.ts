@@ -178,6 +178,7 @@ export class AgentView {
 	private filterText = "";
 	private filtering = false;
 	private composing = false;
+	private syncTimer?: ReturnType<typeof setTimeout>;
 	private loading = true;
 	private flash?: { text: string; until: number };
 	private confirm?: { text: string; run: () => void };
@@ -189,9 +190,16 @@ export class AgentView {
 
 	// ---------------------------------------------------------------- data
 
-	async reload(): Promise<void> {
-		this.loading = true;
-		this.host.requestRender();
+	/**
+	 * Re-read both directories. `silent` keeps the current frame on screen while
+	 * it runs, so a background reconcile never flickers back to "loading".
+	 */
+	async reload(options: { silent?: boolean } = {}): Promise<void> {
+		const anchor = this.selected()?.path;
+		if (!options.silent) {
+			this.loading = true;
+			this.host.requestRender();
+		}
 		try {
 			const infos = await SessionManager.listAll();
 			this.active = infos.map((info) => ({
@@ -211,6 +219,10 @@ export class AgentView {
 			this.loading = false;
 		}
 		this.apply();
+		if (anchor !== undefined) {
+			const index = this.flat.findIndex((row) => row.path === anchor);
+			if (index >= 0) this.cursor = index;
+		}
 		this.host.requestRender();
 	}
 
@@ -247,9 +259,34 @@ export class AgentView {
 		}, isError ? 5000 : 3000);
 	}
 
-	/** Reload without blocking the caller; the view repaints when data lands. */
-	private refresh(): void {
-		void this.reload();
+	/**
+	 * Reconcile with the disk after the view already showed the result. Mutation
+	 * handlers update the in-memory rows first, so a key press repaints on the
+	 * next frame instead of after a full `SessionManager.listAll()` scan.
+	 */
+	private scheduleSync(): void {
+		if (this.syncTimer !== undefined) clearTimeout(this.syncTimer);
+		this.syncTimer = setTimeout(() => {
+			this.syncTimer = undefined;
+			void this.reload({ silent: true });
+		}, 500);
+	}
+
+	/** Move a row between the active and archived in-memory lists. */
+	private moveRow(row: SessionRow, toArchived: boolean, newPath?: string): void {
+		this.active = this.active.filter((candidate) => candidate !== row);
+		this.archived = this.archived.filter((candidate) => candidate !== row);
+		const moved: SessionRow = { ...row, path: newPath ?? row.path, archived: toArchived };
+		if (toArchived) this.archived = [...this.archived, moved];
+		else this.active = [...this.active, moved];
+		this.apply();
+	}
+
+	/** Flash, repaint now, reconcile with the disk a moment later. */
+	private finishMutation(flash: string, isError = false): void {
+		this.flashMessage(flash, isError);
+		this.host.requestRender();
+		this.scheduleSync();
 	}
 
 	// -------------------------------------------------------------- actions
@@ -268,8 +305,7 @@ export class AgentView {
 			try {
 				path = restoreFile(row.path, this.host.options);
 			} catch (error) {
-				this.flashMessage((error as Error).message, true);
-				this.refresh();
+				this.finishMutation((error as Error).message, true);
 				return;
 			}
 		}
@@ -281,16 +317,17 @@ export class AgentView {
 		if (!row) return;
 		try {
 			if (row.archived) {
-				restoreFile(row.path, this.host.options);
-				this.flashMessage("Restored 1 session");
+				const restored = restoreFile(row.path, this.host.options);
+				this.moveRow(row, false, restored);
+				this.finishMutation("Restored 1 session");
 			} else {
 				archiveBatch([row.path], this.host.options);
-				this.flashMessage("Archived 1 · u to undo");
+				this.moveRow(row, true);
+				this.finishMutation("Archived 1 · u to undo");
 			}
 		} catch (error) {
-			this.flashMessage((error as Error).message, true);
+			this.finishMutation((error as Error).message, true);
 		}
-		this.refresh();
 	}
 
 	/** Every active session except the running one. */
@@ -301,12 +338,23 @@ export class AgentView {
 	private undo(): void {
 		try {
 			const result = undoLastBatch(this.host.options);
-			if (!result) this.flashMessage("Nothing to undo");
-			else this.flashMessage(`Restored ${result.restored.length} session${result.restored.length === 1 ? "" : "s"}`);
+			if (!result) {
+				this.finishMutation("Nothing to undo");
+				return;
+			}
+			// Restored files keep their name, so the archived rows can be matched by
+			// file name without another directory scan.
+			const byFile = new Map<string, SessionRow>();
+			for (const row of this.archived) byFile.set(basename(row.path), row);
+			for (const restored of result.restored) {
+				const row = byFile.get(basename(restored));
+				if (row) this.moveRow(row, false, restored);
+			}
+			this.apply();
+			this.finishMutation(`Restored ${result.restored.length} session${result.restored.length === 1 ? "" : "s"}`);
 		} catch (error) {
-			this.flashMessage((error as Error).message, true);
+			this.finishMutation((error as Error).message, true);
 		}
-		this.refresh();
 	}
 
 	private askArchiveAll(): void {
@@ -323,11 +371,11 @@ export class AgentView {
 						rows.map((row) => row.path),
 						this.host.options,
 					);
-					this.flashMessage(`Archived ${rows.length} · u to undo`);
+					for (const row of rows) this.moveRow(row, true);
+					this.finishMutation(`Archived ${rows.length} · u to undo`);
 				} catch (error) {
-					this.flashMessage((error as Error).message, true);
+					this.finishMutation((error as Error).message, true);
 				}
-				this.refresh();
 			},
 		};
 	}

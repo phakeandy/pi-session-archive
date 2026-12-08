@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.1] - 2026-12-08
+
+### Changed
+
+- Archive, restore and undo now repaint from memory in the same frame as the key
+  press and reconcile with the disk 500 ms later, instead of waiting for a full
+  `SessionManager.listAll()` scan (≈600 ms on a 475-session library) before the
+  row moved.
+- The background reconcile keeps the cursor on the same session.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
