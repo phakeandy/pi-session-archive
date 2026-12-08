@@ -22,6 +22,15 @@ pi -e /path/to/pi-session-archive
 
 Then type `/agents`.
 
+### Why a command, not a shortcut
+
+`/agents` needs an `ExtensionCommandContext` — that is where `switchSession` and
+`newSession` live — and shortcut handlers do not get one. So the view is a command,
+and pi's own keybinding conflict rules stay untouched. To open it from a key, wrap
+the editor (`ctx.ui.setEditorComponent`) and dispatch the command text, which is how
+`←` on an empty prompt is wired in the author's setup; see
+[my-powerline](https://github.com/phakeandy/dotfiles/blob/main/pi/.pi/agent/extensions/my-powerline.ts).
+
 ## Why not an "archived ids" list?
 
 DSH keeps a durable `archivedSessionIds` set and never moves logs. That works
