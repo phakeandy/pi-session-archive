@@ -53,7 +53,7 @@ interface Section {
 }
 
 /** What the view asks the caller to do once it closes. */
-export type ViewAction = { kind: "switch"; path: string } | undefined;
+export type ViewAction = { kind: "switch"; path: string } | { kind: "new"; text: string } | undefined;
 
 function archiveOptions(): ArchiveOptions {
 	const archiveDir = join(getAgentDir(), "session-archive");
@@ -166,6 +166,7 @@ interface Line {
 export class AgentView {
 	private readonly host: ViewHost;
 	private readonly filter = new Input({ prompt: "" });
+	private readonly composer = new Input({ prompt: "" });
 	private active: SessionRow[] = [];
 	private archived: SessionRow[] = [];
 	private sections: Section[] = [];
@@ -176,6 +177,7 @@ export class AgentView {
 	private newestFirst = true;
 	private filterText = "";
 	private filtering = false;
+	private composing = false;
 	private loading = true;
 	private flash?: { text: string; until: number };
 	private confirm?: { text: string; run: () => void };
@@ -344,6 +346,20 @@ export class AgentView {
 			return;
 		}
 
+		if (this.composing) {
+			if (matchesKey(data, Key.escape)) {
+				this.composing = false;
+				this.composer.setValue("");
+			} else if (matchesKey(data, Key.enter)) {
+				const text = this.composer.getValue().trim();
+				if (text.length === 0) this.flashMessage("Type a task first");
+				else this.host.done({ kind: "new", text });
+			} else {
+				this.composer.handleInput(data);
+			}
+			return;
+		}
+
 		if (this.filtering) {
 			if (matchesKey(data, Key.escape)) {
 				this.closeFilter(true);
@@ -378,6 +394,9 @@ export class AgentView {
 		else if (matchesKey(data, "/")) {
 			this.filtering = true;
 			this.filter.setValue(this.filterText);
+		} else if (matchesKey(data, "i")) {
+			this.composing = true;
+			this.composer.setValue("");
 		} else if (matchesKey(data, "s")) {
 			this.newestFirst = !this.newestFirst;
 			this.apply();
@@ -455,7 +474,20 @@ export class AgentView {
 		return `${prompt}${fit(rendered, room)}`;
 	}
 
+	private composerLine(width: number): string {
+		const theme = this.host.theme;
+		const prompt = `${BODY}${theme.fg("accent", "✎")} `;
+		const room = Math.max(8, width - 4 - visibleWidth(prompt));
+		const rendered = truncateToWidth(this.composer.render(room)[0] ?? "", room, "");
+		return `${prompt}${fit(rendered, room)}`;
+	}
+
 	private hintsLine(width: number): string {
+		if (this.composing) {
+			const theme = this.host.theme;
+			const left = `${BODY}${theme.fg("muted", "⏎")} ${theme.fg("dim", "new session with this task")}  ${theme.fg("muted", "esc")} ${theme.fg("dim", "cancel")}`;
+			return left;
+		}
 		if (this.confirm) {
 			const theme = this.host.theme;
 			return `${BODY}${theme.fg("warning", this.confirm.text)} ${theme.fg("dim", "y confirm · n cancel")}`;
@@ -468,6 +500,7 @@ export class AgentView {
 			["⏎", "open"],
 			["/", "filter"],
 		];
+		hints.push(["i", "new session"]);
 		hints.push(["tab", this.scope === "all" ? "this folder" : "all folders"]);
 		const theme = this.host.theme;
 		const left = `${BODY}${hints.map(([key, label]) => `${theme.fg("muted", key)} ${theme.fg("dim", label)}`).join(theme.fg("dim", "  "))}`;
@@ -547,7 +580,7 @@ export class AgentView {
 			const text = lines[this.offset + i]?.text ?? "";
 			out.push(this.line(safeWidth, text));
 		}
-		out.push(this.line(safeWidth, ""));
+		out.push(this.line(safeWidth, this.composing ? this.composerLine(safeWidth) : ""));
 		out.push(this.line(safeWidth, this.hintsLine(safeWidth)));
 		out.push(theme.fg("border", `└${"─".repeat(safeWidth - 2)}┘`));
 		return out;
@@ -580,6 +613,16 @@ export default function sessionArchive(pi: ExtensionAPI): void {
 			});
 			if (action?.kind === "switch" && action.path !== currentPath) {
 				await ctx.switchSession(action.path);
+			} else if (action?.kind === "new") {
+				// Seed the real editor instead of sending: the task stays editable, and
+				// image paste / @ completion / skills still apply before it goes out.
+				const text = action.text;
+				const result = await ctx.newSession({
+					withSession: async (next) => {
+						next.ui.setEditorText(text);
+					},
+				});
+				if (result.cancelled) ctx.ui.setEditorText(text);
 			}
 		},
 	});

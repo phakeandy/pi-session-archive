@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- Composer: `i` opens a one-line task prompt; ⏎ starts a new session and seeds
+  the text into the real editor instead of sending it, so image paste, `@`
+  completion, skills and prompt templates still apply. `esc` cancels.
+- The composer replaces the blank row above the hints, so the list never jumps.
+
+### Fixed
+
+- Row layout clipped the message-count column by two characters.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

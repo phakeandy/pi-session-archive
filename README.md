@@ -72,6 +72,7 @@ actions, and hints that only advertise what the current state allows.
 | `a` | archive the selected session; on an archived row, restore it |
 | `u` | undo the last archive batch |
 | `ctrl+l` | archive every session in the current scope except the running one (confirmed) |
+| `i` | type a task for a new session (⏎ starts the session with the text in the editor, `esc` cancels) |
 | `/` | filter by title or directory |
 | `s` | newest first / oldest first |
 | `tab` | all folders / this folder |
@@ -85,6 +86,8 @@ Sections are grouped headings inside one list, not a dashboard: `Sessions`, then
 
 - [x] Archive engine: transactional batches, undo journal, safety guards.
 - [x] `/agents` view over `ctx.ui.custom()`: vim keymap, sections, flash, filter.
+- [x] Composer: `i` types a task, ⏎ starts a new session and seeds the real editor
+      (so image paste, `@` completion and skill expansion still apply).
 - [ ] Left arrow on an empty editor opens the view.
 - [ ] Live sections via heartbeat files `~/.pi/agent/live/<id>.json`
       (`agent_start` / `agent_settled` / `ui_prompt_*`), dead pids reaped.
@@ -105,7 +108,8 @@ The TUI is tested by driving a real pi instance, not by asserting strings:
 ```bash
 # a throwaway agent dir with a handful of copied sessions
 PI_CODING_AGENT_DIR=/tmp/sa/agent pi -e ./pi-session-archive
-# tmux send-keys: a (archive) → list shrinks to 7 and an Archived section appears
+# tmux send-keys: i (compose) → ⏎ → new session with the text in the editor
+#                 a (archive) → list shrinks to 7 and an Archived section appears
 #                 u (undo)    → back to 8, files back under sessions/
 #                 ctrl+l      → "Archive 8 sessions? y confirm" → y → 8 archived
 #                 ⏎ on an archived row → restored on disk, then switched to
