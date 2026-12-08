@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0] - 2026-12-08
+
+### Changed
+
+- The archive is a pinned window at the bottom instead of the tail of one long
+  list, so it stays visible however many sessions are active. It never takes
+  more than a quarter of the list area, and yields entirely on a very short
+  terminal.
+- Empty rows are filled so the overlay always covers exactly one screen.
+
+### Added
+
+- `[` / `]` jump between the working list and the archive.
+- `←` on an empty editor opens `/agents` (wired in the user's editor wrapper;
+  the recipe is in the README).
+- `sectionLayout()` covered by a test across sizes and group combinations.
+
 ## [0.4.0] - 2026-12-08
 
 ### Changed

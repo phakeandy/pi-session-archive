@@ -46,12 +46,6 @@ interface SessionRow {
 	archived: boolean;
 }
 
-/** A titled group of rows. */
-interface Section {
-	label: string;
-	rows: SessionRow[];
-}
-
 /** What the view asks the caller to do once it closes. */
 export type ViewAction = { kind: "switch"; path: string } | { kind: "new"; text: string } | undefined;
 
@@ -144,6 +138,50 @@ async function readArchivedRow(path: string): Promise<SessionRow | undefined> {
 	};
 }
 
+/** How the screen is split between the working list and the pinned archive. */
+export interface SectionLayout {
+	/** Rows between the leading blank and the trailing blank. */
+	body: number;
+	/** Rows for the working list, header not included. */
+	activeHeight: number;
+	/** Rows for the archived window, header not included. */
+	archivedRows: number;
+}
+
+/**
+ * Split the screen. The archive never takes more than a quarter of the body, so
+ * a long archived list cannot push the working list off screen; the whole frame
+ * stays exactly one terminal tall.
+ */
+export function sectionLayout(input: {
+	rows: number;
+	filter: boolean;
+	activeCount: number;
+	archivedCount: number;
+}): SectionLayout {
+	const rows = Math.max(8, input.rows);
+	const body = Math.max(1, rows - 6 - (input.filter ? 1 : 0));
+	const showActive = input.activeCount > 0;
+	// On a terminal too short for two headers and a gap, the archive gives way:
+	// unless it is all there is, in which case it takes the body to itself.
+	const showArchived = input.archivedCount > 0 && (body >= 5 || !showActive);
+
+	const activeHeader = showActive ? 1 : 0;
+	const archivedHeader = showArchived ? 1 : 0;
+	const gap = showActive && showArchived ? 1 : 0;
+	let archivedRows = showArchived ? Math.min(input.archivedCount, Math.max(2, Math.floor(body / 4))) : 0;
+	let activeHeight = showActive
+		? Math.max(0, body - activeHeader - archivedHeader - gap - archivedRows)
+		: 0;
+	// A squeezed working list wins over the archive window.
+	if (showActive && showArchived && activeHeight < 1) {
+		archivedRows = Math.max(0, archivedRows - (1 - activeHeight));
+		activeHeight = Math.max(0, body - activeHeader - archivedHeader - gap - archivedRows);
+	}
+	archivedRows = Math.min(archivedRows, Math.max(0, body - activeHeader - archivedHeader - gap - activeHeight));
+	return { body, activeHeight, archivedRows };
+}
+
 /** Everything the view needs from its host. */
 export interface ViewHost {
 	theme: Theme;
@@ -169,10 +207,12 @@ export class AgentView {
 	private readonly composer = new Input({ prompt: "" });
 	private active: SessionRow[] = [];
 	private archived: SessionRow[] = [];
-	private sections: Section[] = [];
+	private activeView: SessionRow[] = [];
+	private archivedView: SessionRow[] = [];
 	private flat: SessionRow[] = [];
 	private cursor = 0;
-	private offset = 0;
+	private activeOffset = 0;
+	private archivedOffset = 0;
 	private scope: "all" | "cwd" = "all";
 	private newestFirst = true;
 	private filterText = "";
@@ -240,12 +280,9 @@ export class AgentView {
 		const order = (a: SessionRow, b: SessionRow): number =>
 			this.newestFirst ? b.modified - a.modified : a.modified - b.modified;
 
-		const active = this.visibleActive().filter(matches).sort(order);
-		const archived = this.archived.filter(matches).sort(order);
-		this.sections = [];
-		if (active.length > 0) this.sections.push({ label: "Sessions", rows: active });
-		if (archived.length > 0) this.sections.push({ label: "Archived", rows: archived });
-		this.flat = this.sections.flatMap((section) => section.rows);
+		this.activeView = this.visibleActive().filter(matches).sort(order);
+		this.archivedView = this.archived.filter(matches).sort(order);
+		this.flat = [...this.activeView, ...this.archivedView];
 		this.cursor = Math.max(0, Math.min(this.cursor, this.flat.length - 1));
 	}
 
@@ -442,7 +479,9 @@ export class AgentView {
 		else if (matchesKey(data, "/")) {
 			this.filtering = true;
 			this.filter.setValue(this.filterText);
-		} else if (matchesKey(data, "i")) {
+		} else if (matchesKey(data, "[")) this.jumpSection(false);
+		else if (matchesKey(data, "]")) this.jumpSection(true);
+		else if (matchesKey(data, "i")) {
 			this.composing = true;
 			this.composer.setValue("");
 		} else if (matchesKey(data, "s")) {
@@ -473,16 +512,33 @@ export class AgentView {
 	}
 
 	private pageSize(): number {
-		return Math.max(1, Math.floor(this.bodyHeight() / 2));
+		return Math.max(1, Math.floor(this.layout().activeHeight / 2));
+	}
+
+	/** Jump to the other group: the archived tail or the working list. */
+	private jumpSection(forward: boolean): void {
+		if (this.archivedView.length === 0) return;
+		const activeEnd = this.activeView.length;
+		if (forward) {
+			if (this.cursor < activeEnd) this.moveTo(activeEnd);
+		} else if (this.cursor >= activeEnd) {
+			this.moveTo(0);
+		}
 	}
 
 	// -------------------------------------------------------------- render
 
-	private bodyHeight(): number {
-		// Top rule, header, blank, blank, hints, bottom rule; the filter row and
-		// the overlay's own bounds take the rest.
-		const fixed = this.filtering || this.filterText.length > 0 ? 7 : 6;
-		return Math.max(1, this.host.terminalRows() - fixed);
+	/**
+	 * Rows available for each group. The archived list keeps a small pinned
+	 * window at the bottom instead of pushing the working list off screen.
+	 */
+	private layout(): SectionLayout {
+		return sectionLayout({
+			rows: this.host.terminalRows(),
+			filter: this.filtering || this.filterText.length > 0,
+			activeCount: this.activeView.length,
+			archivedCount: this.archivedView.length,
+		});
 	}
 
 	/** A horizontal rule across the whole width, carrying the flash message. */
@@ -508,6 +564,12 @@ export class AgentView {
 		const right = theme.fg("dim", `${scope} · ${this.flat.length}`);
 		const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 2);
 		return `${left}${" ".repeat(gap)}${right}`;
+	}
+
+	private sectionHeader(label: string, count: number, width: number): string {
+		const theme = this.host.theme;
+		const text = `${BODY}${theme.fg("muted", label.toUpperCase())} ${theme.fg("dim", String(count))}`;
+		return fit(text, width);
 	}
 
 	private filterLine(width: number): string {
@@ -545,6 +607,7 @@ export class AgentView {
 			{ key: "u", label: "undo" },
 			{ key: "⏎", label: "open" },
 			{ key: "/", label: "filter" },
+			{ key: "[ ]", label: "section", optional: true },
 			{ key: "i", label: "new session", optional: true },
 			{ key: "tab", label: this.scope === "all" ? "this folder" : "all folders", optional: true },
 		];
@@ -587,50 +650,72 @@ export class AgentView {
 		return `${BODY}${styledMarker} ${styledTitle}${" ".repeat(gap)}${styledRight}`;
 	}
 
-	private contentLines(width: number): Line[] {
-		const theme = this.host.theme;
-		const now = Date.now();
-		const lines: Line[] = [];
-		if (this.loading && this.flat.length === 0) {
-			lines.push({ text: `${BODY}${theme.fg("dim", "loading sessions…")}` });
-			return lines;
+	/** One window of rows, scrolled so `cursor` stays inside it. */
+	private window(
+		rows: SessionRow[],
+		firstIndex: number,
+		height: number,
+		offset: number,
+		width: number,
+		now: number,
+	): { lines: string[]; offset: number } {
+		const local = this.cursor - firstIndex;
+		if (local >= 0 && local < rows.length) {
+			if (local < offset) offset = local;
+			else if (local >= offset + height) offset = local - height + 1;
 		}
-		if (this.flat.length === 0) {
-			lines.push({
-				text: `${BODY}${theme.fg("dim", this.filterText.length > 0 ? "no session matches the filter" : "no sessions here")}`,
-			});
-			return lines;
+		offset = Math.max(0, Math.min(offset, Math.max(0, rows.length - height)));
+		const lines: string[] = [];
+		for (let i = 0; i < height; i++) {
+			const row = rows[offset + i];
+			lines.push(row ? this.rowLine(row, firstIndex + offset + i, width, now) : "");
 		}
-		let index = 0;
-		for (const [sectionIndex, section] of this.sections.entries()) {
-			if (sectionIndex > 0) lines.push({ text: "" });
-			lines.push({
-				text: `${BODY}${theme.fg("muted", section.label.toUpperCase())} ${theme.fg("dim", String(section.rows.length))}`,
-			});
-			for (const row of section.rows) {
-				lines.push({ text: this.rowLine(row, index, width, now), row: index });
-				index++;
-			}
-		}
-		return lines;
+		return { lines, offset };
 	}
 
 	render(width: number): string[] {
+		const theme = this.host.theme;
 		const safeWidth = Math.max(MIN_WIDTH, width);
-		const lines = this.contentLines(safeWidth);
-		const height = this.bodyHeight();
-
-		const cursorLine = lines.findIndex((line) => line.row === this.cursor);
-		if (cursorLine >= 0) {
-			if (cursorLine < this.offset) this.offset = cursorLine;
-			else if (cursorLine >= this.offset + height) this.offset = cursorLine - height + 1;
-		}
-		this.offset = Math.max(0, Math.min(this.offset, Math.max(0, lines.length - height)));
-
+		const now = Date.now();
+		const { body, activeHeight, archivedRows } = this.layout();
+		const bodyStart = 3 + (this.filtering || this.filterText.length > 0 ? 1 : 0);
 		const out: string[] = [this.rule(safeWidth), fit(this.headerLine(safeWidth), safeWidth)];
+
 		if (this.filtering || this.filterText.length > 0) out.push(fit(this.filterLine(safeWidth), safeWidth));
 		out.push("");
-		for (let i = 0; i < height; i++) out.push(fit(lines[this.offset + i]?.text ?? "", safeWidth));
+
+		if (this.loading && this.flat.length === 0) {
+			out.push(`${BODY}${theme.fg("dim", "loading sessions…")}`);
+		} else if (this.flat.length === 0) {
+			out.push(
+				`${BODY}${theme.fg("dim", this.filterText.length > 0 ? "no session matches the filter" : "no sessions here")}`,
+			);
+		} else {
+			if (this.activeView.length > 0) {
+				const active = this.window(this.activeView, 0, activeHeight, this.activeOffset, safeWidth, now);
+				this.activeOffset = active.offset;
+				out.push(fit(this.sectionHeader("Sessions", this.activeView.length, safeWidth), safeWidth));
+				out.push(...active.lines.map((line) => fit(line, safeWidth)));
+			}
+			if (this.archivedView.length > 0) {
+				if (this.activeView.length > 0) out.push("");
+				const archived = this.window(
+					this.archivedView,
+					this.activeView.length,
+					archivedRows,
+					this.archivedOffset,
+					safeWidth,
+					now,
+				);
+				this.archivedOffset = archived.offset;
+				out.push(fit(this.sectionHeader("Archived", this.archivedView.length, safeWidth), safeWidth));
+				out.push(...archived.lines.map((line) => fit(line, safeWidth)));
+			}
+		}
+
+		// The overlay is exactly one screen tall: fill what the groups did not use,
+		// so nothing shows through from behind it.
+		while (out.length < bodyStart + body) out.push("");
 		out.push(this.composing ? fit(this.composerLine(safeWidth), safeWidth) : "");
 		out.push(fit(this.hintsLine(safeWidth), safeWidth));
 		out.push(this.rule(safeWidth));

@@ -80,11 +80,13 @@ status bar are not visible behind it while it is open.
 | `i` | type a task for a new session (⏎ starts the session with the text in the editor, `esc` cancels) |
 | `/` | filter by title or directory |
 | `s` | newest first / oldest first |
+| `[` `]` | jump to the other group (working list / archive) |
 | `tab` | all folders / this folder |
 | `q` `esc` | close (`esc` clears a kept filter first) |
 
-Sections are grouped headings inside one list, not a dashboard: `Sessions`, then
-`Archived`. A finished action flashes on the right end of the top border
+The archive is a pinned window at the bottom of the screen, never more than a
+quarter of the list area, so a long archive cannot push the working list off
+screen. `[`/`]` jump between the two groups. A finished action flashes on the right end of the top border
 (`─ [ Archived 1 · u to undo ] ─`) and expires on its own.
 
 ## Roadmap

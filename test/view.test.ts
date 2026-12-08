@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { relativeAge } from "../src/index.ts";
+import { relativeAge, sectionLayout } from "../src/index.ts";
 
 const NOW = Date.parse("2026-12-08T12:00:00Z");
 const ago = (ms: number): string => relativeAge(NOW - ms, NOW);
@@ -22,4 +22,32 @@ test("relative age stays short and single-unit", () => {
 
 test("relative age never goes negative for a future timestamp", () => {
 	assert.equal(relativeAge(NOW + 60_000, NOW), "0s");
+});
+
+test("section layout fills exactly one screen", () => {
+	// rows - fixed(6) - filter should equal what the groups draw between them.
+	for (const rows of [8, 10, 13, 24, 36, 60]) {
+		for (const filter of [false, true]) {
+			for (const [activeCount, archivedCount] of [
+				[0, 0],
+				[5, 0],
+				[0, 5],
+				[5, 1],
+				[5, 40],
+				[200, 40],
+			]) {
+				const layout = sectionLayout({ rows, filter, activeCount, archivedCount });
+				const showsArchive = layout.archivedRows > 0;
+				const groups =
+					(activeCount > 0 ? 1 + layout.activeHeight : 0) +
+					(showsArchive ? 1 + layout.archivedRows + (activeCount > 0 ? 1 : 0) : 0);
+				// Blank rows fill whatever the groups do not use; the groups never
+				// overflow the body and never leave the frame shorter than the screen.
+				assert.equal(layout.body, rows - 6 - (filter ? 1 : 0));
+				assert.ok(groups <= layout.body, `rows=${rows} filter=${filter} ${activeCount}/${archivedCount}`);
+				assert.ok(layout.activeHeight >= 0 && layout.archivedRows >= 0);
+				if (layout.archivedRows > 0) assert.ok(layout.archivedRows <= Math.max(2, Math.ceil(layout.body / 4)));
+			}
+		}
+	}
 });
