@@ -250,6 +250,11 @@ export class AgentView {
 		return this.active.filter((row) => row.cwd === this.host.cwd);
 	}
 
+	private visibleArchived(): SessionRow[] {
+		if (this.scope === "all") return this.archivedRows;
+		return this.archivedRows.filter((row) => row.cwd === this.host.cwd);
+	}
+
 	private apply(): void {
 		const query = this.filterText.trim().toLowerCase();
 		const matches = (row: SessionRow): boolean =>
@@ -266,7 +271,9 @@ export class AgentView {
 		this.groups = {
 			working,
 			completed,
-			archived: this.archivedRows.filter(matches).sort(order),
+			// The archive obeys the same folder scope, so `tab` is the only switch
+			// that changes what the list covers.
+			archived: this.visibleArchived().filter(matches).sort(order),
 		};
 		this.flat = [...working, ...completed];
 		if (this.includeArchived) this.flat.push(...this.groups.archived);
