@@ -433,8 +433,8 @@ export class AgentView {
 		else if (matchesKey(data, Key.down) || matchesKey(data, "j")) this.moveBy(1);
 		else if (matchesKey(data, Key.pageUp) || matchesKey(data, "ctrl+u")) this.moveBy(-this.pageSize());
 		else if (matchesKey(data, Key.pageDown) || matchesKey(data, "ctrl+d")) this.moveBy(this.pageSize());
-		else if (matchesKey(data, Key.home)) this.moveTo(0);
-		else if (matchesKey(data, Key.end)) this.moveTo(this.flat.length - 1);
+		else if (matchesKey(data, Key.home) || matchesKey(data, "g")) this.moveTo(0);
+		else if (matchesKey(data, Key.end) || matchesKey(data, "shift+g")) this.moveTo(this.flat.length - 1);
 		else if (matchesKey(data, Key.enter)) this.openSelected();
 		else if (matchesKey(data, "a")) this.toggleArchive();
 		else if (matchesKey(data, "u")) this.undo();
@@ -479,45 +479,41 @@ export class AgentView {
 	// -------------------------------------------------------------- render
 
 	private bodyHeight(): number {
-		// top border, header, blank, blank, hints, bottom border, plus one row of
-		// slack because the host may reserve a row of its own.
-		const fixed = this.filtering || this.filterText.length > 0 ? 11 : 10;
+		// Top rule, header, blank, blank, hints, bottom rule; the filter row and
+		// the overlay's own bounds take the rest.
+		const fixed = this.filtering || this.filterText.length > 0 ? 7 : 6;
 		return Math.max(1, this.host.terminalRows() - fixed);
 	}
 
-	private topBorder(width: number): string {
+	/** A horizontal rule across the whole width, carrying the flash message. */
+	private rule(width: number): string {
 		const theme = this.host.theme;
 		const flash = this.flash && this.flash.until > Date.now() ? this.flash.text : undefined;
-		if (!flash) return theme.fg("border", `┌${"─".repeat(width - 2)}┐`);
-		const label = ` ${truncateToWidth(flash, Math.max(4, width - 16), "…")} `;
+		if (!flash) return theme.fg("border", "─".repeat(width));
+		const label = ` ${truncateToWidth(flash, Math.max(4, width - 20), "…")} `;
 		const used = visibleWidth(label) + 2;
-		const right = Math.max(2, Math.min(6, width - 4 - used));
-		const left = Math.max(0, width - 4 - used - right);
+		const right = Math.max(2, Math.min(6, width - 2 - used));
+		const left = Math.max(0, width - 2 - used - right);
 		return (
-			theme.fg("border", `┌${"─".repeat(left)}`) +
+			theme.fg("border", "─".repeat(left)) +
 			theme.fg("muted", `[${label}]`) +
-			theme.fg("border", `${"─".repeat(right)}┐`)
+			theme.fg("border", "─".repeat(right))
 		);
-	}
-
-	private line(width: number, text: string): string {
-		return `${this.host.theme.fg("border", "│")} ${fit(text, width - 4)} ${this.host.theme.fg("border", "│")}`;
 	}
 
 	private headerLine(width: number): string {
 		const theme = this.host.theme;
 		const left = `${BODY}${theme.bold("pi agents")}`;
-		const count = this.flat.length;
 		const scope = this.scope === "all" ? "all folders" : basename(this.host.cwd) || "this folder";
-		const right = theme.fg("dim", `${scope} · ${count}`);
-		const gap = Math.max(1, width - 4 - visibleWidth(left) - visibleWidth(right));
+		const right = theme.fg("dim", `${scope} · ${this.flat.length}`);
+		const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 2);
 		return `${left}${" ".repeat(gap)}${right}`;
 	}
 
 	private filterLine(width: number): string {
 		const theme = this.host.theme;
 		const prompt = `${BODY}${theme.fg("accent", "/")} `;
-		const room = Math.max(8, width - 4 - visibleWidth(prompt));
+		const room = Math.max(8, width - visibleWidth(prompt) - 2);
 		const rendered = truncateToWidth(this.filter.render(room)[0] ?? "", room, "");
 		return `${prompt}${fit(rendered, room)}`;
 	}
@@ -525,37 +521,49 @@ export class AgentView {
 	private composerLine(width: number): string {
 		const theme = this.host.theme;
 		const prompt = `${BODY}${theme.fg("accent", "✎")} `;
-		const room = Math.max(8, width - 4 - visibleWidth(prompt));
+		const room = Math.max(8, width - visibleWidth(prompt) - 2);
 		const rendered = truncateToWidth(this.composer.render(room)[0] ?? "", room, "");
 		return `${prompt}${fit(rendered, room)}`;
 	}
 
+	/**
+	 * Hints for the current state. Hints are whole units: on a narrow terminal the
+	 * optional ones at the end drop out instead of being cut mid-word.
+	 */
 	private hintsLine(width: number): string {
+		const theme = this.host.theme;
 		if (this.composing) {
-			const theme = this.host.theme;
-			const left = `${BODY}${theme.fg("muted", "⏎")} ${theme.fg("dim", "new session with this task")}  ${theme.fg("muted", "esc")} ${theme.fg("dim", "cancel")}`;
-			return left;
+			return `${BODY}${theme.fg("muted", "⏎")} ${theme.fg("dim", "new session with this task")}  ${theme.fg("muted", "esc")} ${theme.fg("dim", "cancel")}`;
 		}
 		if (this.confirm) {
-			const theme = this.host.theme;
 			return `${BODY}${theme.fg("warning", this.confirm.text)} ${theme.fg("dim", "y confirm · n cancel")}`;
 		}
 		const selected = this.selected();
-		const hints: Array<[string, string]> = [
-			["a", selected?.archived ? "restore" : "archive"],
-			["ctrl+l", "archive all"],
-			["u", "undo"],
-			["⏎", "open"],
-			["/", "filter"],
+		const hints: Array<{ key: string; label: string; optional?: boolean }> = [
+			{ key: "a", label: selected?.archived ? "restore" : "archive" },
+			{ key: "ctrl+l", label: "archive all" },
+			{ key: "u", label: "undo" },
+			{ key: "⏎", label: "open" },
+			{ key: "/", label: "filter" },
+			{ key: "i", label: "new session", optional: true },
+			{ key: "tab", label: this.scope === "all" ? "this folder" : "all folders", optional: true },
 		];
-		hints.push(["i", "new session"]);
-		hints.push(["tab", this.scope === "all" ? "this folder" : "all folders"]);
-		const theme = this.host.theme;
-		const left = `${BODY}${hints.map(([key, label]) => `${theme.fg("muted", key)} ${theme.fg("dim", label)}`).join(theme.fg("dim", "  "))}`;
-		const right = theme.fg("dim", "q close");
-		const gap = width - 4 - visibleWidth(left) - visibleWidth(right);
-		if (gap < 1) return left;
-		return `${left}${" ".repeat(gap)}${right}`;
+		const right = `${theme.fg("muted", "q")} ${theme.fg("dim", "close")}`;
+		const render = (list: typeof hints): string =>
+			`${BODY}${list.map((hint) => `${theme.fg("muted", hint.key)} ${theme.fg("dim", hint.label)}`).join(theme.fg("dim", "  "))}`;
+
+		let shown = [...hints];
+		const fits = (list: typeof hints): boolean =>
+			width - visibleWidth(render(list)) - visibleWidth(right) - 2 >= 1;
+		while (!fits(shown)) {
+			const optional = shown.map((hint) => hint.optional === true).lastIndexOf(true);
+			if (optional >= 0) shown.splice(optional, 1);
+			else if (shown.length > 1) shown = shown.slice(0, -1);
+			else break;
+		}
+		const left = render(shown);
+		const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 2);
+		return fit(`${left}${" ".repeat(gap)}${right}`, width);
 	}
 
 	private rowLine(row: SessionRow, index: number, width: number, now: number): string {
@@ -566,10 +574,9 @@ export class AgentView {
 		const meta = `${age.padStart(3)} ${String(row.messages).padStart(4)}`;
 		const project = this.scope === "all" ? basename(row.cwd) || "—" : "";
 		const right = project.length > 0 ? `${project}  ${meta}` : meta;
-		const leftWidth = Math.max(4, width - 9 - visibleWidth(right));
-		const title = truncateToWidth(row.title, leftWidth, "…");
-		// BODY + marker + space on the left, width-4 is the inner content width.
-		const gap = Math.max(1, width - 8 - visibleWidth(title) - visibleWidth(right));
+		const titleWidth = Math.max(4, width - 5 - visibleWidth(right));
+		const title = truncateToWidth(row.title, titleWidth, "…");
+		const gap = Math.max(1, width - 4 - visibleWidth(title) - visibleWidth(right));
 		const styledTitle = row.archived
 			? theme.fg("dim", title)
 			: isCursor
@@ -597,8 +604,9 @@ export class AgentView {
 		let index = 0;
 		for (const [sectionIndex, section] of this.sections.entries()) {
 			if (sectionIndex > 0) lines.push({ text: "" });
-			const heading = `${BODY}${theme.fg("muted", section.label.toUpperCase())} ${theme.fg("dim", String(section.rows.length))}`;
-			lines.push({ text: heading });
+			lines.push({
+				text: `${BODY}${theme.fg("muted", section.label.toUpperCase())} ${theme.fg("dim", String(section.rows.length))}`,
+			});
 			for (const row of section.rows) {
 				lines.push({ text: this.rowLine(row, index, width, now), row: index });
 				index++;
@@ -608,7 +616,6 @@ export class AgentView {
 	}
 
 	render(width: number): string[] {
-		const theme = this.host.theme;
 		const safeWidth = Math.max(MIN_WIDTH, width);
 		const lines = this.contentLines(safeWidth);
 		const height = this.bodyHeight();
@@ -620,17 +627,13 @@ export class AgentView {
 		}
 		this.offset = Math.max(0, Math.min(this.offset, Math.max(0, lines.length - height)));
 
-		const out: string[] = [this.topBorder(safeWidth)];
-		out.push(this.line(safeWidth, this.headerLine(safeWidth)));
-		if (this.filtering || this.filterText.length > 0) out.push(this.line(safeWidth, this.filterLine(safeWidth)));
-		out.push(this.line(safeWidth, ""));
-		for (let i = 0; i < height; i++) {
-			const text = lines[this.offset + i]?.text ?? "";
-			out.push(this.line(safeWidth, text));
-		}
-		out.push(this.line(safeWidth, this.composing ? this.composerLine(safeWidth) : ""));
-		out.push(this.line(safeWidth, this.hintsLine(safeWidth)));
-		out.push(theme.fg("border", `└${"─".repeat(safeWidth - 2)}┘`));
+		const out: string[] = [this.rule(safeWidth), fit(this.headerLine(safeWidth), safeWidth)];
+		if (this.filtering || this.filterText.length > 0) out.push(fit(this.filterLine(safeWidth), safeWidth));
+		out.push("");
+		for (let i = 0; i < height; i++) out.push(fit(lines[this.offset + i]?.text ?? "", safeWidth));
+		out.push(this.composing ? fit(this.composerLine(safeWidth), safeWidth) : "");
+		out.push(fit(this.hintsLine(safeWidth), safeWidth));
+		out.push(this.rule(safeWidth));
 		return out;
 	}
 }
@@ -658,7 +661,7 @@ export default function sessionArchive(pi: ExtensionAPI): void {
 						tui.requestRender();
 					},
 				};
-			});
+			}, { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0 } });
 			if (action?.kind === "switch" && action.path !== currentPath) {
 				await ctx.switchSession(action.path);
 			} else if (action?.kind === "new") {

@@ -60,14 +60,19 @@ an archived file directly with `pi --session <path>`, or restore it from the vie
 ## Keymap
 
 Following [pi-context-view](https://github.com/dimk90/pi-context-view)'s reading of
-pi's own UI rules: bordered frame, accent cursor without a selection background,
-`j`/`k` navigation, `/` for a real `Input` filter so printable keys stay free for
-actions, and hints that only advertise what the current state allows.
+pi's own UI rules: a full-width rule top and bottom instead of a box, accent
+cursor without a selection background, `j`/`k` navigation, `/` for a real `Input`
+filter so printable keys stay free for actions, and hints that only advertise
+what the current state allows and drop whole units on a narrow terminal.
+
+The view is a 100% overlay, so it owns the screen: pi's transcript, editor and
+status bar are not visible behind it while it is open.
 
 | Key | Action |
 | --- | --- |
 | `j` `k` `↓` `↑` | move |
-| `PgUp`/`PgDn`, `ctrl+u`/`ctrl+d`, `Home`/`End` | page / jump |
+| `PgUp`/`PgDn`, `ctrl+u`/`ctrl+d` | page |
+| `g` `G`, `Home`/`End` | first / last row |
 | `⏎` | open the session (an archived one is restored first, so new turns are not appended to a file the pickers cannot see) |
 | `a` | archive the selected session; on an archived row, restore it |
 | `u` | undo the last archive batch |

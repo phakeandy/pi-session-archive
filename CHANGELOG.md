@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0] - 2026-12-08
+
+### Changed
+
+- The view is a full-screen overlay (`width: 100%`, `maxHeight: 100%`), so the
+  transcript, editor and status bar are hidden while it is open.
+- Framing is two full-width rules instead of a box: no side borders, content uses
+  the whole width.
+- Hints drop whole units when the terminal is narrow, instead of being cut
+  mid-word.
+
+### Added
+
+- `g` / `G` jump to the first and last row, next to `Home` / `End`.
+
 ## [0.3.1] - 2026-12-08
 
 ### Changed
