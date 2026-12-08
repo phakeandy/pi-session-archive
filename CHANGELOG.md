@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.7.0] - 2026-12-08
+
+### Changed
+
+- **Three sections instead of four.** `Needs input` is gone: it invited jumping
+  into a session that was merely idle, which resurfaced it as completed. The
+  list is now `Working` / `Completed` / `Archived`.
+- Working rows show how long the agent has been working on them (12s, 3m12s,
+  1h04m, 2d3h), accumulating across turns, instead of "last touched".
+- The archive is folded by default to one header line and unfolds on `]`.
+- The view opens on the current folder; `tab` still shows every folder.
+
+### Added
+
+- `⏎` on a working row jumps the tmux client to the pane that owns the session,
+  because a second pi cannot see that session's live output. Without a pane it
+  refuses instead of opening a stale copy.
+- Cached session index (`session-archive/index.json`): parses each file once,
+  keyed by size and mtime, warmed at session start. Opening the view is ~10 ms
+  instead of ~900 ms for a few hundred sessions.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

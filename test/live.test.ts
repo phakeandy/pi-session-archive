@@ -5,7 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { HEARTBEAT_STALE_MS, isAlive, readHeartbeats, removeHeartbeat, writeHeartbeat } from "../src/live.ts";
+import {
+	HeartbeatWriter,
+	HEARTBEAT_STALE_MS,
+	isAlive,
+	readHeartbeats,
+	removeHeartbeat,
+	workDuration,
+	writeHeartbeat,
+} from "../src/live.ts";
 
 function sandbox(name: string): string {
 	const dir = join(tmpdir(), `pi-live-${name}-${process.pid}-${Math.random().toString(36).slice(2, 7)}`);
@@ -93,8 +101,63 @@ test("liveness follows the pid", () => {
 	assert.equal(isAlive(999_999_999), false);
 });
 
+const heartbeatBase = {
+	pid: process.pid,
+	sessionFile: "/sessions/one.jsonl",
+	cwd: "/proj",
+	state: "working" as const,
+	updatedAt: Date.now(),
+	startedAt: Date.now(),
+	workedMs: 0,
+};
+
 test("a directory that does not exist yet reads as empty", () => {
 	const dir = join(sandbox("missing"), "nested", "live");
 	rmSync(dir, { recursive: true, force: true });
 	assert.deepEqual(readHeartbeats(dir).bySession.size, 0);
+});
+
+test("work time accumulates across episodes", () => {
+	const dir = sandbox("worktime");
+	const writer = new HeartbeatWriter(dir);
+	const t0 = 1_000_000;
+	writer.update("/sessions/one.jsonl", "/proj", "working", t0);
+	assert.equal(writer.duration(t0), 0, "an episode that just started has no time yet");
+	assert.equal(writer.duration(t0 + 90_000), 90_000);
+	// Settling banks the episode.
+	writer.update("/sessions/one.jsonl", "/proj", "needs-input", t0 + 90_000);
+	assert.equal(writer.duration(t0 + 90_000), 90_000);
+	// A second episode adds to it instead of replacing it.
+	writer.update("/sessions/one.jsonl", "/proj", "working", t0 + 100_000);
+	assert.equal(writer.duration(t0 + 130_000), 120_000);
+	writer.stop();
+});
+
+test("work time resets when the process switches session", () => {
+	const dir = sandbox("worktime-switch");
+	const writer = new HeartbeatWriter(dir);
+	writer.update("/sessions/one.jsonl", "/proj", "working", 1_000_000);
+	assert.equal(writer.duration(1_060_000), 60_000);
+	writer.update("/sessions/two.jsonl", "/proj", "working", 1_120_000);
+	assert.equal(writer.duration(1_120_000), 0);
+	writer.stop();
+});
+
+test("a heartbeat carries the tmux pane and work time", () => {
+	const dir = sandbox("tmux");
+	const writer = new HeartbeatWriter(dir, { TMUX_PANE: "%7", TMUX: "/tmp/tmux-1000/default,999,0" });
+	writer.update("/sessions/one.jsonl", "/proj", "working");
+	const found = readHeartbeats(dir).bySession.get("/sessions/one.jsonl");
+	assert.equal(found?.tmuxPane, "%7");
+	assert.equal(found?.tmuxSocket, "/tmp/tmux-1000/default");
+	assert.equal(found?.state, "working");
+	assert.equal(typeof found?.workStartedAt, "number");
+	assert.ok(workDuration(found!, Date.now() + 30_000) >= 30_000);
+	writer.stop();
+});
+
+test("workDuration is zero for an idle session", () => {
+	const heartbeat = { ...heartbeatBase, state: "needs-input" as const, workedMs: 12_000 };
+	assert.equal(workDuration(heartbeat, Date.now()), 12_000);
+	assert.equal(workDuration({ ...heartbeat, workedMs: 0 }, Date.now()), 0);
 });

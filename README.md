@@ -73,47 +73,70 @@ status bar are not visible behind it while it is open.
 | `j` `k` `↓` `↑` | move |
 | `PgUp`/`PgDn`, `ctrl+u`/`ctrl+d` | page |
 | `g` `G`, `Home`/`End` | first / last row |
-| `⏎` | open the session (an archived one is restored first, so new turns are not appended to a file the pickers cannot see) |
+| `⏎` | open the session; on a working session, jump to its tmux pane instead (see below) |
 | `a` | archive the selected session; on an archived row, restore it |
 | `u` | undo the last archive batch |
 | `ctrl+l` | archive every **completed** session in the current scope, behind a confirm |
 | `i` | type a task for a new session (⏎ starts the session with the text in the editor, `esc` cancels) |
 | `/` | filter by title or directory |
 | `s` | newest first / oldest first |
-| `[` `]` | jump to the previous / next group |
-| `tab` | all folders / this folder |
+| `[` `]` | jump to the previous / next group (`]` unfolds the archive) |
+| `tab` | all folders / this folder (starts on this folder) |
 | `q` `esc` | close (`esc` clears a kept filter first) |
 
-Rows are grouped by what the session is doing right now:
+Rows are grouped by what the session is doing right now — three sections, and
+nothing else:
 
 | Group | Meaning |
 | --- | --- |
-| `Needs input` | running, idle, waiting for you |
-| `Working` | running, the agent is mid-turn |
-| `Completed` | not running |
-| `Archived` | moved out of the sessions directory |
+| `Working` | running, the agent is mid-turn; shows how long it has been working |
+| `Completed` | everything that is not running |
+| `Archived` | moved out of the sessions directory, folded by default |
 
-The archive is a pinned window at the bottom, never more than a quarter of the
-list area, so it cannot push the working set off screen. Archiving a session that
-is still running is refused — its process would keep writing to a file the
-pickers can no longer see.
+The archive folds to a single header line (`ARCHIVED 6  ] open`) and unfolds when
+you jump into it; leaving it folds it again. Archiving a session that is still
+running is refused — its process would keep writing to a file the pickers can no
+longer see.
 
 Live state comes from heartbeats: each running pi with this extension writes
-`<agentDir>/live/<pid>.json` (state, session file, cwd) on every state change and
-every 15 s. Readers drop files whose process is gone, so a crash leaves nothing
-behind. A session running **without** this extension reports as `Completed` —
-which is the honest answer, since nothing is reporting for it. A finished action flashes on the right end of the top border
+`<agentDir>/live/<pid>.json` (state, session file, cwd, work time, tmux pane) on
+every state change and every 15 s. Readers drop files whose process is gone, so a
+crash leaves nothing behind. A session running **without** this extension reports
+as `Completed` — the honest answer, since nothing is reporting for it.
+
+### Working rows open in tmux, not here
+
+Two pi processes cannot usefully share one session: the second process reads the
+file as it was when it opened, so it never sees the output the first one keeps
+appending. Resuming a working session is therefore not an option. `⏎` on a
+working row switches your tmux client to the pane that owns it, which is what you
+wanted anyway. Outside tmux it refuses with `Live in pid 1234 · resuming here
+would miss its output`.
+
+### Listing is cached
+
+`SessionManager.listAll()` re-parses every session file on every call (~900 ms for
+470 sessions). This view keeps its own index — same parse, cached per file by
+size and mtime, persisted to `session-archive/index.json` — so opening the view
+costs readdir + stat: **~10 ms** cold-start-after-restart, ~7 ms warm, versus
+~900 ms for the native scan. The index is also warmed in the background at
+session start, so the first `/agents` does not pay even that.
+
+A finished action flashes on the right end of the top border
 (`─ [ Archived 1 · u to undo ] ─`) and expires on its own.
 
 ## Roadmap
 
 - [x] Archive engine: transactional batches, undo journal, safety guards.
 - [x] `/agents` view over `ctx.ui.custom()`: vim keymap, sections, flash, filter.
-- [x] Grouping by live state: needs input / working / completed, via heartbeats.
+- [x] Working / completed / archived sections via heartbeats, with work time.
+- [x] `⏎` on a working session jumps to its tmux pane.
+- [x] Cached session index: the view opens in ~10 ms instead of ~900 ms.
 - [x] Composer: `i` types a task, ⏎ starts a new session and seeds the real editor
       (so image paste, `@` completion and skill expansion still apply).
 - [ ] Left arrow on an empty editor opens the view.
 - [ ] Spawn a session from the composer in tmux / Herdr.
+- [ ] Read tmux/Herdr panes to find sessions the extension did not start.
 
 ## Development
 
@@ -133,8 +156,10 @@ PI_CODING_AGENT_DIR=/tmp/sa/agent pi -e ./pi-session-archive
 # tmux send-keys: i (compose) → ⏎ → new session with the text in the editor
 #                 a (archive) → list shrinks to 7 and an Archived section appears
 #                 u (undo)    → back to 8, files back under sessions/
-#                 ctrl+l      → "Archive 8 sessions? y confirm" → y → 8 archived
-#                 ⏎ on an archived row → restored on disk, then switched to
+#                 ctrl+l      → "Archive 6 sessions? y confirm" → y → completed archived
+#                 ⏎ on a working row  → client switches to that session's tmux pane
+#                 ⏎ on a completed row → switched to that session
+#                 ]           → unfolds the archive; [ folds it back
 ```
 
 ## License

@@ -2,65 +2,38 @@
  * `/agents` — the archive-first session list.
  *
  * Rendering follows the same rules as pi's native selectors and
- * pi-context-view: a bordered frame, accent cursor without a selection
+ * pi-context-view: full-width rules, an accent cursor without a selection
  * background, `j`/`k` navigation, `/` for a real `Input` filter so printable
  * keys stay free for actions, and hints that only advertise what the current
  * state allows.
  *
- * Only this view knows about the archive. Pi's own `/resume`, `--continue` and
- * `-r` stay consistent because archiving moves the file out of the sessions
- * directory; see ./core.ts.
+ * Three sections, nothing else: what is running now, what has finished, and
+ * what has been archived. Only this view knows about the archive; pi's own
+ * `/resume`, `--continue` and `-r` stay consistent because archiving moves the
+ * file out of the sessions directory (see ./core.ts).
  */
-import { readFile, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
-import {
-	type ExtensionAPI,
-	type ExtensionCommandContext,
-	type Theme,
-	getAgentDir,
-	SessionManager,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { join } from "node:path";
 
-import {
-	type ArchiveOptions,
-	archiveBatch,
-	listArchived,
-	restoreFile,
-	sessionIdFromFile,
-	undoLastBatch,
-} from "./core.ts";
-import {
-	type Heartbeat,
-	HeartbeatWriter,
-	type LiveState,
-	readHeartbeats,
-} from "./live.ts";
+import { type ArchiveOptions, archiveBatch, restoreFile, undoLastBatch } from "./core.ts";
+import { type Heartbeat, HeartbeatWriter, readHeartbeats, workDuration } from "./live.ts";
+import { type ScanEntry, SessionIndex } from "./scan.ts";
+import { focusTmuxPane } from "./tmux.ts";
 
 /** Two-space body indent inside the frame. */
 const BODY = "  ";
 /** Narrowest frame that still keeps the inner padding. */
 const MIN_WIDTH = 30;
-/** One navigable session row. */
-interface SessionRow {
-	path: string;
-	id: string;
-	cwd: string;
-	title: string;
-	modified: number;
-	messages: number;
-	archived: boolean;
-}
 
-/**
- * Where a row belongs. A live heartbeat decides the first two; everything that
- * is not running right now is completed, which is what "archive all" sweeps.
- */
-export type GroupKey = "needs" | "working" | "completed" | "archived";
+type SessionRow = ScanEntry;
 
-/** Display order: the two live groups first, then the working set, then the archive. */
+/** Where a row belongs: running now, finished, or moved out of the way. */
+export type GroupKey = "working" | "completed" | "archived";
+
+/** Display order. The archive is last and folded by default. */
 export const GROUPS: ReadonlyArray<{ key: GroupKey; label: string }> = [
-	{ key: "needs", label: "Needs input" },
 	{ key: "working", label: "Working" },
 	{ key: "completed", label: "Completed" },
 	{ key: "archived", label: "Archived" },
@@ -69,6 +42,35 @@ export const GROUPS: ReadonlyArray<{ key: GroupKey; label: string }> = [
 /** What the view asks the caller to do once it closes. */
 export type ViewAction = { kind: "switch"; path: string } | { kind: "new"; text: string } | undefined;
 
+export interface ViewHost {
+	theme: Theme;
+	options: ArchiveOptions;
+	cwd: string;
+	currentPath: string | undefined;
+	terminalRows(): number;
+	requestRender(): void;
+	done(action: ViewAction): void;
+}
+
+/**
+ * One index per process. The view and the background warm-up share it, so the
+ * first `/agents` after a restart is already warm.
+ */
+let sharedIndex: SessionIndex | undefined;
+
+function sessionIndex(options: ArchiveOptions): SessionIndex {
+	if (sharedIndex === undefined) {
+		sharedIndex = new SessionIndex({
+			cacheFile: join(options.archiveDir, "index.json"),
+			roots: [
+				{ dir: options.sessionsDir, archived: false },
+				{ dir: options.archiveDir, archived: true },
+			],
+		});
+	}
+	return sharedIndex;
+}
+
 function archiveOptions(): ArchiveOptions {
 	const archiveDir = join(getAgentDir(), "session-archive");
 	return {
@@ -76,21 +78,6 @@ function archiveOptions(): ArchiveOptions {
 		archiveDir,
 		journalPath: join(archiveDir, "journal.jsonl"),
 	};
-}
-
-function plainText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (Array.isArray(content)) {
-		return content
-			.map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text: unknown }).text) : ""))
-			.join(" ");
-	}
-	return "";
-}
-
-function sessionTitle(name: string | undefined, firstMessage: string): string {
-	const title = (name ?? "").trim() || firstMessage.replace(/\s+/g, " ").trim();
-	return title.length > 0 ? title : "(empty session)";
 }
 
 /** Compact age: 12s 5m 3h 2d 4w 6mo 1y. */
@@ -110,6 +97,18 @@ export function relativeAge(then: number, now: number): string {
 	return `${Math.round(days / 365)}y`;
 }
 
+/** Elapsed working time: 8s, 3m12s, 1h04m, 2d3h. */
+export function formatDuration(ms: number): string {
+	const seconds = Math.max(0, Math.round(ms / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	const minutes = Math.floor(seconds / 60);
+	if (minutes < 60) return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
+	const days = Math.floor(hours / 24);
+	return `${days}d${hours % 24}h`;
+}
+
 /** Pad or clip one plain line to exactly `width` visible columns. */
 function fit(text: string, width: number): string {
 	const current = visibleWidth(text);
@@ -118,62 +117,21 @@ function fit(text: string, width: number): string {
 	return text + " ".repeat(width - current);
 }
 
-/** Read one archived session far enough to show it in the list. */
-async function readArchivedRow(path: string): Promise<SessionRow | undefined> {
-	let text: string;
-	try {
-		text = await readFile(path, "utf8");
-	} catch {
-		return undefined;
-	}
-	let cwd = "";
-	let name: string | undefined;
-	let firstMessage = "";
-	let messages = 0;
-	for (const line of text.split("\n")) {
-		if (!line.startsWith("{")) continue;
-		let entry: Record<string, unknown>;
-		try {
-			entry = JSON.parse(line) as Record<string, unknown>;
-		} catch {
-			continue;
-		}
-		if (entry.type === "session") cwd = String(entry.cwd ?? "");
-		else if (entry.type === "session_info") name = typeof entry.name === "string" ? entry.name : undefined;
-		else if (entry.type === "message") {
-			messages++;
-			const message = entry.message as Record<string, unknown> | undefined;
-			if (!firstMessage && message?.role === "user") firstMessage = plainText(message.content);
-		}
-	}
-	const { mtimeMs } = await stat(path);
-	return {
-		path,
-		id: sessionIdFromFile(path),
-		cwd,
-		title: sessionTitle(name, firstMessage),
-		modified: mtimeMs,
-		messages,
-		archived: true,
-	};
-}
-
-/** Row budget for each group, in GROUPS order. */
 export interface GroupLayout {
 	/** Rows between the leading blank and the trailing blank. */
 	body: number;
-	/** Content rows per group, headers and gaps not included. */
+	/** Content rows per group, in GROUPS order; headers and gaps not included. */
 	heights: number[];
 }
 
 /**
- * Split the body between the groups. Live groups come first, the archive is
- * capped at a quarter so it never grows into the working set, and whatever is
- * left goes to completed sessions. A group with a zero height is not drawn.
+ * Split the body between the groups. Working rows are never squeezed out, the
+ * archive is capped at a quarter so it cannot grow into the working set, and the
+ * rest goes to completed sessions. A group with a zero height is not drawn.
  */
 export function groupHeights(input: { body: number; counts: number[] }): GroupLayout {
 	const body = Math.max(1, input.body);
-	const counts = input.counts.slice(0, GROUPS.length);
+	const counts = [input.counts[0] ?? 0, input.counts[1] ?? 0, input.counts[2] ?? 0];
 	const heights = new Array<number>(GROUPS.length).fill(0);
 	const nonEmpty = counts.map((count, index) => (count > 0 ? index : -1)).filter((index) => index >= 0);
 	if (nonEmpty.length === 0) return { body, heights };
@@ -187,12 +145,9 @@ export function groupHeights(input: { body: number; counts: number[] }): GroupLa
 		return { body, heights };
 	}
 
-	const [needs, working, completed, archived] = [0, 1, 2, 3];
-	const liveCap = Math.max(2, Math.floor(available / 3));
-	for (const index of [needs, working]) {
-		heights[index] = Math.min(counts[index], liveCap, available);
-		available -= heights[index];
-	}
+	const [working, completed, archived] = [0, 1, 2];
+	heights[working] = Math.min(counts[working], Math.max(2, Math.floor(available / 3)), available);
+	available -= heights[working];
 	const archiveCap = Math.max(1, Math.floor(body / 4));
 	heights[archived] = Math.min(counts[archived], archiveCap, available);
 	available -= heights[archived];
@@ -200,7 +155,7 @@ export function groupHeights(input: { body: number; counts: number[] }): GroupLa
 	available -= heights[completed];
 
 	// Leftover rows: grow the archive, then the completed list.
-	for (const index of [archived, completed, needs, working]) {
+	for (const index of [archived, completed, working]) {
 		if (available <= 0) break;
 		const grow = Math.min(available, counts[index] - heights[index]);
 		if (grow > 0) {
@@ -211,51 +166,34 @@ export function groupHeights(input: { body: number; counts: number[] }): GroupLa
 	return { body, heights };
 }
 
-/** Everything the view needs from its host. *//** Everything the view needs from its host. */
-export interface ViewHost {
-	theme: Theme;
-	options: ArchiveOptions;
-	/** Directory of the running session, for the "this folder" scope. */
-	cwd: string;
-	/** File of the running session; never archived by "archive all". */
-	currentPath?: string;
-	terminalRows: () => number;
-	requestRender: () => void;
-	done: (action: ViewAction) => void;
-}
-
-/** One rendered content line; `row` links it to a navigable session. */
-interface Line {
-	text: string;
-	row?: number;
-}
-
 export class AgentView {
 	private readonly host: ViewHost;
+	private readonly index: SessionIndex;
 	private readonly filter = new Input({ prompt: "" });
 	private readonly composer = new Input({ prompt: "" });
 	private active: SessionRow[] = [];
-	private archived: SessionRow[] = [];
-	private groups: Record<GroupKey, SessionRow[]> = { needs: [], working: [], completed: [], archived: [] };
-	private offsets: Record<GroupKey, number> = { needs: 0, working: 0, completed: 0, archived: 0 };
+	private archivedRows: SessionRow[] = [];
+	private groups: Record<GroupKey, SessionRow[]> = { working: [], completed: [], archived: [] };
+	private offsets: Record<GroupKey, number> = { working: 0, completed: 0, archived: 0 };
 	private flat: SessionRow[] = [];
 	private live: Map<string, Heartbeat> = new Map();
 	private liveTimer?: ReturnType<typeof setInterval>;
 	private cursor = 0;
-	private scope: "all" | "cwd" = "all";
+	private scope: "all" | "cwd" = "cwd";
 	private newestFirst = true;
 	private filterText = "";
 	private filtering = false;
 	private composing = false;
+	private archivedOpen = false;
 	private syncTimer?: ReturnType<typeof setTimeout>;
-	private loading = true;
 	private flash?: { text: string; until: number };
 	private confirm?: { text: string; run: () => void };
 
 	constructor(host: ViewHost) {
 		this.host = host;
+		this.index = sessionIndex(host.options);
 		this.refreshLive();
-		void this.reload();
+		this.reload();
 		// Other sessions change state while this view is open; the snapshot we
 		// loaded would go stale within seconds.
 		this.liveTimer = setInterval(() => {
@@ -269,56 +207,42 @@ export class AgentView {
 		this.liveTimer = undefined;
 		if (this.syncTimer !== undefined) clearTimeout(this.syncTimer);
 		this.syncTimer = undefined;
+		this.index.save();
 	}
 
-	/** Re-read heartbeats; returns true when any grouping changed. */
-	private refreshLive(): boolean {
-		const scan = readHeartbeats(join(getAgentDir(), "live"));
-		const changed = scan.reaped.length > 0;
-		this.live = scan.bySession;
-		const before = JSON.stringify(Object.keys(this.groups).map((key) => this.groups[key as GroupKey].map((row) => row.path)));
-		this.apply();
-		const after = JSON.stringify(Object.keys(this.groups).map((key) => this.groups[key as GroupKey].map((row) => row.path)));
-		return changed || before !== after;
+	private get includeArchived(): boolean {
+		return this.archivedOpen || this.filterText.length > 0;
 	}
 
 	// ---------------------------------------------------------------- data
 
 	/**
-	 * Re-read both directories. `silent` keeps the current frame on screen while
-	 * it runs, so a background reconcile never flickers back to "loading".
+	 * Re-read the index and the heartbeats. The index only re-parses files whose
+	 * size or mtime changed, so this costs a few milliseconds and happens inline:
+	 * the view paints real rows on its first frame instead of a spinner.
 	 */
-	async reload(options: { silent?: boolean } = {}): Promise<void> {
-		const anchor = this.selected()?.path;
-		if (!options.silent) {
-			this.loading = true;
-			this.host.requestRender();
-		}
+	reload(): void {
 		try {
-			const infos = await SessionManager.listAll();
-			this.active = infos.map((info) => ({
-				path: info.path,
-				id: info.id,
-				cwd: info.cwd,
-				title: sessionTitle(info.name, info.firstMessage),
-				modified: info.modified.getTime(),
-				messages: info.messageCount,
-				archived: false,
-			}));
-			const archived = await Promise.all(listArchived(this.host.options).map(readArchivedRow));
-			this.archived = archived.filter((row): row is SessionRow => row !== undefined);
-			this.live = readHeartbeats(join(getAgentDir(), "live")).bySession;
+			const { entries } = this.index.scan();
+			this.active = entries.filter((entry) => !entry.archived);
+			this.archivedRows = entries.filter((entry) => entry.archived);
 		} catch (error) {
 			this.flashMessage(`Cannot list sessions: ${(error as Error).message}`, true);
-		} finally {
-			this.loading = false;
 		}
+		this.refreshLive();
+	}
+
+	/** Re-read heartbeats; returns true when any grouping changed. */
+	private refreshLive(): boolean {
+		const scan = readHeartbeats(join(getAgentDir(), "live"));
+		this.live = scan.bySession;
+		const before = this.signature();
 		this.apply();
-		if (anchor !== undefined) {
-			const index = this.flat.findIndex((row) => row.path === anchor);
-			if (index >= 0) this.cursor = index;
-		}
-		this.host.requestRender();
+		return scan.reaped.length > 0 || before !== this.signature();
+	}
+
+	private signature(): string {
+		return GROUPS.map((group) => this.groups[group.key].map((row) => row.path).join("|")).join("/");
 	}
 
 	private visibleActive(): SessionRow[] {
@@ -329,60 +253,65 @@ export class AgentView {
 	private apply(): void {
 		const query = this.filterText.trim().toLowerCase();
 		const matches = (row: SessionRow): boolean =>
-			query.length === 0 ||
-			row.title.toLowerCase().includes(query) ||
-			row.cwd.toLowerCase().includes(query);
+			query.length === 0 || row.title.toLowerCase().includes(query) || row.cwd.toLowerCase().includes(query);
 		const order = (a: SessionRow, b: SessionRow): number =>
 			this.newestFirst ? b.modified - a.modified : a.modified - b.modified;
 
-		const needs: SessionRow[] = [];
 		const working: SessionRow[] = [];
 		const completed: SessionRow[] = [];
 		for (const row of this.visibleActive().filter(matches).sort(order)) {
-			const heartbeat = this.live.get(row.path);
-			if (heartbeat?.state === "working") working.push(row);
-			else if (heartbeat?.state === "needs-input") needs.push(row);
+			if (this.live.get(row.path)?.state === "working") working.push(row);
 			else completed.push(row);
 		}
 		this.groups = {
-			needs,
 			working,
 			completed,
-			archived: this.archived.filter(matches).sort(order),
+			archived: this.archivedRows.filter(matches).sort(order),
 		};
-		this.flat = [...needs, ...working, ...completed, ...this.groups.archived];
+		this.flat = [...working, ...completed];
+		if (this.includeArchived) this.flat.push(...this.groups.archived);
 		this.cursor = Math.max(0, Math.min(this.cursor, this.flat.length - 1));
 	}
 
 	private flashMessage(text: string, isError = false): void {
 		this.flash = { text, until: Date.now() + (isError ? 5000 : 3000) };
-		setTimeout(() => {
-			if (this.flash && this.flash.until <= Date.now()) {
-				this.flash = undefined;
-				this.host.requestRender();
-			}
-		}, isError ? 5000 : 3000);
+		setTimeout(
+			() => {
+				if (this.flash && this.flash.until <= Date.now()) {
+					this.flash = undefined;
+					this.host.requestRender();
+				}
+			},
+			isError ? 5000 : 3000,
+		);
+	}
+
+	/** Flash and repaint, without touching the disk. */
+	private notice(text: string, isError = false): void {
+		this.flashMessage(text, isError);
+		this.host.requestRender();
 	}
 
 	/**
 	 * Reconcile with the disk after the view already showed the result. Mutation
 	 * handlers update the in-memory rows first, so a key press repaints on the
-	 * next frame instead of after a full `SessionManager.listAll()` scan.
+	 * next frame instead of waiting for a scan.
 	 */
 	private scheduleSync(): void {
 		if (this.syncTimer !== undefined) clearTimeout(this.syncTimer);
 		this.syncTimer = setTimeout(() => {
 			this.syncTimer = undefined;
-			void this.reload({ silent: true });
+			this.reload();
+			this.host.requestRender();
 		}, 500);
 	}
 
 	/** Move a row between the active and archived in-memory lists. */
 	private moveRow(row: SessionRow, toArchived: boolean, newPath?: string): void {
-		this.active = this.active.filter((candidate) => candidate !== row);
-		this.archived = this.archived.filter((candidate) => candidate !== row);
+		this.active = this.active.filter((candidate) => candidate.path !== row.path);
+		this.archivedRows = this.archivedRows.filter((candidate) => candidate.path !== row.path);
 		const moved: SessionRow = { ...row, path: newPath ?? row.path, archived: toArchived };
-		if (toArchived) this.archived = [...this.archived, moved];
+		if (toArchived) this.archivedRows = [...this.archivedRows, moved];
 		else this.active = [...this.active, moved];
 		this.apply();
 	}
@@ -400,11 +329,32 @@ export class AgentView {
 		return this.flat[this.cursor];
 	}
 
-	/** Open a session. An archived one is put back first, so new turns are not
-	 * appended to a file the native pickers cannot see. */
+	/** A live session is owned by another process; its file must not move. */
+	private isLive(row: SessionRow): boolean {
+		return row.archived === false && this.live.has(row.path);
+	}
+
+	/**
+	 * Open a session, or go to the pane that is already running it. Resuming a
+	 * working session here would show a stale file while the other process keeps
+	 * appending to it, so that is never offered.
+	 */
 	private openSelected(): void {
 		const row = this.selected();
 		if (!row) return;
+		const heartbeat = this.live.get(row.path);
+		if (heartbeat?.state === "working") {
+			if (heartbeat.pid === process.pid) {
+				this.host.done(undefined);
+				return;
+			}
+			if (heartbeat.tmuxPane !== undefined && focusTmuxPane({ pane: heartbeat.tmuxPane, socket: heartbeat.tmuxSocket })) {
+				this.host.done(undefined);
+				return;
+			}
+			this.notice(`Live in pid ${heartbeat.pid} · resuming here would miss its output`, true);
+			return;
+		}
 		let path = row.path;
 		if (row.archived) {
 			try {
@@ -417,16 +367,11 @@ export class AgentView {
 		this.host.done({ kind: "switch", path });
 	}
 
-	/** A live session keeps its file: the running process still writes to it. */
-	private isLive(row: SessionRow): boolean {
-		return row.archived === false && this.live.has(row.path);
-	}
-
 	private toggleArchive(): void {
 		const row = this.selected();
 		if (!row) return;
 		if (this.isLive(row)) {
-			this.finishMutation("Session is running · not archived");
+			this.notice("Session is running · not archived");
 			return;
 		}
 		try {
@@ -444,25 +389,24 @@ export class AgentView {
 		}
 	}
 
-	/** Every active session except the running one. */
 	/** "Archive all" sweeps completed sessions, never one that is still running. */
 	private archiveableAll(): SessionRow[] {
-		return this.groups.completed.filter((row) => row.path !== this.host.currentPath);
+		return this.groups.completed.filter((row) => row.path !== this.host.currentPath && !this.isLive(row));
 	}
 
 	private undo(): void {
 		try {
 			const result = undoLastBatch(this.host.options);
 			if (!result) {
-				this.finishMutation("Nothing to undo");
+				this.notice("Nothing to undo");
 				return;
 			}
-			// Restored files keep their name, so the archived rows can be matched by
-			// file name without another directory scan.
-			const byFile = new Map<string, SessionRow>();
-			for (const row of this.archived) byFile.set(basename(row.path), row);
+			// Restored files keep their name, so the archived rows can be matched
+			// without another directory scan.
+			const byPath = new Map<string, SessionRow>();
+			for (const row of this.archivedRows) byPath.set(row.path.slice(row.path.lastIndexOf("/") + 1), row);
 			for (const restored of result.restored) {
-				const row = byFile.get(basename(restored));
+				const row = byPath.get(restored.slice(restored.lastIndexOf("/") + 1));
 				if (row) this.moveRow(row, false, restored);
 			}
 			this.apply();
@@ -475,7 +419,7 @@ export class AgentView {
 	private askArchiveAll(): void {
 		const rows = this.archiveableAll();
 		if (rows.length === 0) {
-			this.flashMessage("Nothing to archive");
+			this.notice("Nothing completed to archive");
 			return;
 		}
 		this.confirm = {
@@ -515,7 +459,7 @@ export class AgentView {
 				this.composer.setValue("");
 			} else if (matchesKey(data, Key.enter)) {
 				const text = this.composer.getValue().trim();
-				if (text.length === 0) this.flashMessage("Type a task first");
+				if (text.length === 0) this.notice("Type a task first");
 				else this.host.done({ kind: "new", text });
 			} else {
 				this.composer.handleInput(data);
@@ -587,39 +531,79 @@ export class AgentView {
 	private moveTo(index: number): void {
 		if (this.flat.length === 0) return;
 		this.cursor = Math.max(0, Math.min(index, this.flat.length - 1));
+		// Moving out of the archive folds it again, so it cannot silently eat the
+		// bottom of the screen for the rest of the visit.
+		if (this.archivedOpen && this.filterText.length === 0) {
+			const archiveStart = this.flat.length - this.groups.archived.length;
+			if (this.cursor < archiveStart) {
+				this.archivedOpen = false;
+				this.apply();
+			}
+		}
 	}
 
 	private pageSize(): number {
-		return Math.max(1, Math.floor(this.layout().activeHeight / 2));
+		return Math.max(1, Math.floor(this.layout().body / 2));
 	}
 
-	/** Jump to the other group: the archived tail or the working list. */
-	/** Jump to the start of the next or previous non-empty group. */
-	private jumpSection(forward: boolean): void {
-		const starts: number[] = [];
-		let index = 0;
+	/** Where each visible group starts in `flat`. */
+	private sections(): Array<{ key: GroupKey; start: number; length: number }> {
+		const out: Array<{ key: GroupKey; start: number; length: number }> = [];
+		let start = 0;
 		for (const group of GROUPS) {
 			const rows = this.groups[group.key];
-			if (rows.length > 0) starts.push(index);
-			index += rows.length;
+			if (group.key === "archived" && !this.includeArchived) {
+				// Folded, but still a jump target: `]` unfolds it.
+				if (rows.length > 0) out.push({ key: "archived", start, length: rows.length });
+				continue;
+			}
+			if (rows.length > 0) out.push({ key: group.key, start, length: rows.length });
+			start += rows.length;
 		}
-		if (starts.length < 2) return;
-		const current = starts.findLastIndex((start) => start <= this.cursor);
-		const target = forward ? current + 1 : current - 1;
-		if (target >= 0 && target < starts.length) this.moveTo(starts[target]);
+		return out;
+	}
+
+	/** Unfold the archive and put the cursor on its first row. */
+	private expandArchive(): void {
+		if (this.groups.archived.length === 0) return;
+		this.archivedOpen = true;
+		this.apply();
+		this.moveTo(this.flat.length - this.groups.archived.length);
+	}
+
+	/** Jump to the start of the next or previous visible group. */
+	private jumpSection(forward: boolean): void {
+		const sections = this.sections();
+		if (sections.length === 0) return;
+		const current = sections.findLastIndex((section) => section.start <= this.cursor);
+		const target = current + (forward ? 1 : -1);
+		if (target < 0 || target >= sections.length) return;
+		const section = sections[target];
+		if (section.key === "archived" && !this.includeArchived) {
+			this.expandArchive();
+			return;
+		}
+		this.moveTo(section.start);
 	}
 
 	// -------------------------------------------------------------- render
 
 	/**
-	 * Rows available for each group. The archived list keeps a small pinned
-	 * window at the bottom instead of pushing the working list off screen.
+	 * Row budgets for the three groups, plus how many lines the folded archive
+	 * needs. The archive folds to a single header, so the working set gets the
+	 * screen until you ask for it.
 	 */
-	private layout(): GroupLayout {
-		return groupHeights({
-			body: Math.max(1, Math.max(8, this.host.terminalRows()) - 6 - (this.filtering || this.filterText.length > 0 ? 1 : 0)),
-			counts: GROUPS.map((group) => this.groups[group.key].length),
-		});
+	private layout(): { full: number; body: number; heights: number[]; folded: boolean } {
+		const showFilter = this.filtering || this.filterText.length > 0;
+		const full = Math.max(1, Math.max(8, this.host.terminalRows()) - 6 - (showFilter ? 1 : 0));
+		const folded = !this.includeArchived && this.groups.archived.length > 0;
+		const body = Math.max(1, full - (folded ? 2 : 0));
+		const counts = [
+			this.groups.working.length,
+			this.groups.completed.length,
+			this.includeArchived ? this.groups.archived.length : 0,
+		];
+		return { full, body, heights: groupHeights({ body, counts }).heights, folded };
 	}
 
 	/** A horizontal rule across the whole width, carrying the flash message. */
@@ -632,25 +616,23 @@ export class AgentView {
 		const right = Math.max(2, Math.min(6, width - 2 - used));
 		const left = Math.max(0, width - 2 - used - right);
 		return (
-			theme.fg("border", "─".repeat(left)) +
-			theme.fg("muted", `[${label}]`) +
-			theme.fg("border", "─".repeat(right))
+			theme.fg("border", "─".repeat(left)) + theme.fg("muted", `[${label}]`) + theme.fg("border", "─".repeat(right))
 		);
 	}
 
 	private headerLine(width: number): string {
 		const theme = this.host.theme;
 		const left = `${BODY}${theme.bold("pi agents")}`;
-		const scope = this.scope === "all" ? "all folders" : basename(this.host.cwd) || "this folder";
-		const live = this.groups.needs.length + this.groups.working.length;
-		const right = theme.fg("dim", `${scope}${live > 0 ? ` · ${live} live` : ""}`);
+		const scope = this.scope === "all" ? "all folders" : this.host.cwd.split("/").pop() || "this folder";
+		const right = theme.fg("dim", scope);
 		const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 2);
 		return `${left}${" ".repeat(gap)}${right}`;
 	}
 
-	private sectionHeader(label: string, count: number, width: number): string {
+	private sectionHeader(label: string, count: number, width: number, suffix?: string): string {
 		const theme = this.host.theme;
-		const text = `${BODY}${theme.fg("muted", label.toUpperCase())} ${theme.fg("dim", String(count))}`;
+		const tail = suffix === undefined ? "" : `  ${theme.fg("dim", suffix)}`;
+		const text = `${BODY}${theme.fg("muted", label.toUpperCase())} ${theme.fg("dim", String(count))}${tail}`;
 		return fit(text, width);
 	}
 
@@ -683,13 +665,14 @@ export class AgentView {
 			return `${BODY}${theme.fg("warning", this.confirm.text)} ${theme.fg("dim", "y confirm · n cancel")}`;
 		}
 		const selected = this.selected();
+		const working = selected !== undefined && this.live.get(selected.path)?.state === "working";
 		const hints: Array<{ key: string; label: string; optional?: boolean }> = [
 			{ key: "a", label: selected?.archived ? "restore" : "archive" },
 			{ key: "ctrl+l", label: "archive completed" },
 			{ key: "u", label: "undo" },
-			{ key: "⏎", label: "open" },
+			{ key: "⏎", label: working ? "jump to pane" : "open" },
 			{ key: "/", label: "filter" },
-			{ key: "[ ]", label: "group", optional: true },
+			{ key: "[ ]", label: this.includeArchived ? "group" : "group · archive folded", optional: true },
 			{ key: "i", label: "new session", optional: true },
 			{ key: "tab", label: this.scope === "all" ? "this folder" : "all folders", optional: true },
 		];
@@ -698,8 +681,7 @@ export class AgentView {
 			`${BODY}${list.map((hint) => `${theme.fg("muted", hint.key)} ${theme.fg("dim", hint.label)}`).join(theme.fg("dim", "  "))}`;
 
 		let shown = [...hints];
-		const fits = (list: typeof hints): boolean =>
-			width - visibleWidth(render(list)) - visibleWidth(right) - 2 >= 1;
+		const fits = (list: typeof hints): boolean => width - visibleWidth(render(list)) - visibleWidth(right) - 2 >= 1;
 		while (!fits(shown)) {
 			const optional = shown.map((hint) => hint.optional === true).lastIndexOf(true);
 			if (optional >= 0) shown.splice(optional, 1);
@@ -715,9 +697,13 @@ export class AgentView {
 		const theme = this.host.theme;
 		const isCursor = index === this.cursor;
 		const marker = isCursor ? "▸" : " ";
-		const age = relativeAge(row.modified, now);
-		const meta = `${age.padStart(3)} ${String(row.messages).padStart(4)}`;
-		const project = this.scope === "all" ? basename(row.cwd) || "—" : "";
+		const heartbeat = this.live.get(row.path);
+		// A working row says how long it has been working; every other row says
+		// how long ago it was last touched.
+		const stamp =
+			heartbeat?.state === "working" ? formatDuration(workDuration(heartbeat, now)) : relativeAge(row.modified, now);
+		const meta = `${stamp.padStart(3)} ${String(row.messages).padStart(4)}`;
+		const project = this.scope === "all" ? (row.cwd.split("/").pop() || "—") : "";
 		const right = project.length > 0 ? `${project}  ${meta}` : meta;
 		const titleWidth = Math.max(4, width - 5 - visibleWidth(right));
 		const title = truncateToWidth(row.title, titleWidth, "…");
@@ -726,9 +712,11 @@ export class AgentView {
 			? theme.fg("dim", title)
 			: isCursor
 				? theme.fg("accent", title)
-				: theme.fg("text", title);
+				: heartbeat !== undefined
+					? theme.fg("text", title)
+					: theme.fg("text", title);
 		const styledMarker = isCursor ? theme.fg("accent", marker) : theme.fg("dim", marker);
-		const styledRight = isCursor ? theme.fg("muted", right) : theme.fg("dim", right);
+		const styledRight = heartbeat?.state === "working" ? theme.fg("accent", right) : isCursor ? theme.fg("muted", right) : theme.fg("dim", right);
 		return `${BODY}${styledMarker} ${styledTitle}${" ".repeat(gap)}${styledRight}`;
 	}
 
@@ -736,7 +724,7 @@ export class AgentView {
 		const theme = this.host.theme;
 		const safeWidth = Math.max(MIN_WIDTH, width);
 		const now = Date.now();
-		const { body, heights } = this.layout();
+		const { full, heights, folded } = this.layout();
 		const showFilter = this.filtering || this.filterText.length > 0;
 		const bodyStart = 3 + (showFilter ? 1 : 0);
 		const out: string[] = [this.rule(safeWidth), fit(this.headerLine(safeWidth), safeWidth)];
@@ -744,12 +732,14 @@ export class AgentView {
 		if (showFilter) out.push(fit(this.filterLine(safeWidth), safeWidth));
 		out.push("");
 
-		if (this.loading && this.flat.length === 0) {
-			out.push(`${BODY}${theme.fg("dim", "loading sessions…")}`);
-		} else if (this.flat.length === 0) {
-			out.push(
-				`${BODY}${theme.fg("dim", this.filterText.length > 0 ? "no session matches the filter" : "no sessions here")}`,
-			);
+		if (this.groups.working.length + this.groups.completed.length === 0) {
+			const message =
+				this.filterText.length > 0
+					? "no session matches the filter"
+					: this.scope === "cwd" && this.active.length > 0
+						? "no sessions in this folder · tab for all folders"
+						: "no sessions here";
+			out.push(`${BODY}${theme.fg("dim", message)}`);
 		} else {
 			let firstIndex = 0;
 			let drawn = 0;
@@ -778,10 +768,14 @@ export class AgentView {
 				firstIndex += rows.length;
 			}
 		}
+		if (folded) {
+			out.push("");
+			out.push(fit(this.sectionHeader("Archived", this.groups.archived.length, safeWidth, "] open"), safeWidth));
+		}
 
 		// The overlay is exactly one screen tall: fill what the groups did not use,
 		// so nothing shows through from behind it.
-		while (out.length < bodyStart + body) out.push("");
+		while (out.length < bodyStart + full) out.push("");
 		out.push(this.composing ? fit(this.composerLine(safeWidth), safeWidth) : "");
 		out.push(fit(this.hintsLine(safeWidth), safeWidth));
 		out.push(this.rule(safeWidth));
@@ -806,6 +800,17 @@ export default function sessionArchive(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		const { sessionFile, cwd } = current(ctx);
 		writer.update(sessionFile, cwd, "needs-input");
+		// Warm the session index while the user is reading the transcript: a cold
+		// scan costs as much as pi's own `listAll`, a warm one a few milliseconds,
+		// and this way nobody waits for it.
+		const warm = setTimeout(() => {
+			try {
+				sessionIndex(archiveOptions()).scan();
+			} catch {
+				// A broken index only means the next open pays for the scan.
+			}
+		}, 1500);
+		warm.unref?.();
 	});
 	pi.on("agent_start", (_event, ctx) => {
 		const { sessionFile, cwd } = current(ctx);
@@ -821,26 +826,29 @@ export default function sessionArchive(pi: ExtensionAPI): void {
 		description: "Session list with archiving",
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
 			const currentPath = ctx.sessionManager.getSessionFile();
-			const action = await ctx.ui.custom<ViewAction>((tui, theme, _keybindings, done) => {
-				const view = new AgentView({
-					theme,
-					options: archiveOptions(),
-					cwd: ctx.sessionManager.getCwd(),
-					currentPath,
-					terminalRows: () => tui.terminal.rows,
-					requestRender: () => tui.requestRender(),
-					done,
-				});
-				return {
-					render: (width: number) => view.render(width),
-					invalidate: () => {},
-					dispose: () => view.dispose(),
-					handleInput: (data: string) => {
-						view.handleInput(data);
-						tui.requestRender();
-					},
-				};
-			}, { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0 } });
+			const action = await ctx.ui.custom<ViewAction>(
+				(tui, theme, _keybindings, done) => {
+					const view = new AgentView({
+						theme,
+						options: archiveOptions(),
+						cwd: ctx.sessionManager.getCwd(),
+						currentPath,
+						terminalRows: () => tui.terminal.rows,
+						requestRender: () => tui.requestRender(),
+						done,
+					});
+					return {
+						render: (width: number) => view.render(width),
+						invalidate: () => {},
+						dispose: () => view.dispose(),
+						handleInput: (data: string) => {
+							view.handleInput(data);
+							tui.requestRender();
+						},
+					};
+				},
+				{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0 } },
+			);
 			if (action?.kind === "switch" && action.path !== currentPath) {
 				await ctx.switchSession(action.path);
 			} else if (action?.kind === "new") {

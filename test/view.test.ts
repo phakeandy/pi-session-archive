@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { groupHeights, relativeAge } from "../src/index.ts";
+import { formatDuration, groupHeights, relativeAge } from "../src/index.ts";
 
 const NOW = Date.parse("2026-12-08T12:00:00Z");
 const ago = (ms: number): string => relativeAge(NOW - ms, NOW);
@@ -25,24 +25,24 @@ test("relative age never goes negative for a future timestamp", () => {
 });
 
 test("group heights never overflow the body", () => {
-	// counts are [needs, working, completed, archived]
+	// counts are [working, completed, archived]
 	const cases = [
-		[0, 0, 0, 0],
-		[0, 0, 5, 0],
-		[1, 0, 5, 0],
-		[0, 1, 5, 0],
-		[2, 1, 400, 6],
-		[400, 400, 400, 400],
-		[300, 0, 0, 0],
+		[0, 0, 0],
+		[0, 5, 0],
+		[1, 5, 0],
+		[1, 5, 6],
+		[2, 400, 6],
+		[400, 400, 400],
+		[300, 0, 0],
+		[0, 0, 3],
 	];
 	for (const bodies of [1, 2, 4, 6, 10, 18, 30, 60]) {
 		for (const counts of cases) {
 			const { heights } = groupHeights({ body: bodies, counts });
-			const nonEmpty = counts.filter((count) => count > 0).length;
 			const drawn = heights.filter((height, index) => height > 0 && counts[index] > 0).length;
 			const overhead = drawn + Math.max(0, drawn - 1);
 			const used = heights.reduce((sum, height) => sum + height, 0) + overhead;
-			assert.ok(used <= bodies, `body=${bodies} counts=${counts} used=${used} nonEmpty=${nonEmpty}`);
+			assert.ok(used <= bodies, `body=${bodies} counts=${counts} used=${used}`);
 			for (const [index, height] of heights.entries()) {
 				assert.ok(height <= counts[index], `group ${index} got ${height} of ${counts[index]}`);
 			}
@@ -50,13 +50,27 @@ test("group heights never overflow the body", () => {
 	}
 });
 
-test("the archive window stays small next to a long working list", () => {
-	const { heights } = groupHeights({ body: 30, counts: [0, 0, 400, 50] });
-	assert.ok(heights[3] <= Math.max(1, Math.floor(30 / 4)), `archive got ${heights[3]}`);
-	assert.ok(heights[2] >= 20, `completed got ${heights[2]}`);
+test("working rows are never squeezed out by a long completed list", () => {
+	const { heights } = groupHeights({ body: 24, counts: [3, 400, 40] });
+	assert.equal(heights[0], 3, "all three working sessions stay visible");
 });
 
-test("a live group keeps the body when the terminal is short", () => {
-	const { heights } = groupHeights({ body: 4, counts: [2, 1, 300, 9] });
-	assert.ok(heights[0] + heights[1] > 0);
+test("the archive window stays small next to a long completed list", () => {
+	const { heights } = groupHeights({ body: 30, counts: [0, 400, 50] });
+	assert.ok(heights[2] <= Math.max(1, Math.floor(30 / 4)), `archive got ${heights[2]}`);
+	assert.ok(heights[1] >= 20, `completed got ${heights[1]}`);
+});
+
+test("a working group keeps the body when the terminal is short", () => {
+	const { heights } = groupHeights({ body: 4, counts: [2, 300, 9] });
+	assert.ok(heights[0] > 0);
+});
+
+test("work duration reads as a clock, not a decimal", () => {
+	assert.equal(formatDuration(0), "0s");
+	assert.equal(formatDuration(8_400), "8s");
+	assert.equal(formatDuration(59_600), "1m00s");
+	assert.equal(formatDuration(192_000), "3m12s");
+	assert.equal(formatDuration(3_840_000), "1h04m");
+	assert.equal(formatDuration(183_600_000), "2d3h");
 });

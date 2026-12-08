@@ -32,6 +32,23 @@ export interface Heartbeat {
 	updatedAt: number;
 	/** Unix ms the process started this session. */
 	startedAt: number;
+	/** Milliseconds already spent working before the current episode. */
+	workedMs: number;
+	/** When the current working episode began; absent while idle. */
+	workStartedAt?: number;
+	/** tmux pane hosting the session, `%12`, when it runs inside tmux. */
+	tmuxPane?: string;
+	/** tmux server socket, so a jump reaches the right server. */
+	tmuxSocket?: string;
+}
+
+/**
+ * Total time this session has spent with the agent running: finished episodes
+ * plus the one in progress. Zero for a session that is not working.
+ */
+export function workDuration(heartbeat: Heartbeat, now: number): number {
+	const episode = heartbeat.workStartedAt === undefined ? 0 : Math.max(0, now - heartbeat.workStartedAt);
+	return Math.max(0, heartbeat.workedMs) + episode;
 }
 
 /** Is a pid still around? EPERM means alive but owned by someone else. */
@@ -53,6 +70,10 @@ function validate(value: unknown): Heartbeat | undefined {
 	}
 	if (raw.state !== "working" && raw.state !== "needs-input") return undefined;
 	const number = (field: unknown): number => (typeof field === "number" && Number.isFinite(field) ? field : 0);
+	const optional = (field: unknown): number | undefined =>
+		typeof field === "number" && Number.isFinite(field) ? field : undefined;
+	const text = (field: unknown): string | undefined =>
+		typeof field === "string" && field.length > 0 ? field : undefined;
 	return {
 		pid: raw.pid,
 		sessionFile: raw.sessionFile,
@@ -60,6 +81,10 @@ function validate(value: unknown): Heartbeat | undefined {
 		state: raw.state,
 		updatedAt: number(raw.updatedAt),
 		startedAt: number(raw.startedAt),
+		workedMs: number(raw.workedMs),
+		workStartedAt: optional(raw.workStartedAt),
+		tmuxPane: text(raw.tmuxPane),
+		tmuxSocket: text(raw.tmuxSocket),
 	};
 }
 
@@ -136,9 +161,16 @@ export class HeartbeatWriter {
 	private readonly startedAt = Date.now();
 	private timer?: ReturnType<typeof setInterval>;
 	private readonly dir: string;
+	private readonly tmuxPane?: string;
+	private readonly tmuxSocket?: string;
+	private workedMs = 0;
+	private workStartedAt?: number;
 
-	constructor(dir: string) {
+	constructor(dir: string, env: Record<string, string | undefined> = process.env) {
 		this.dir = dir;
+		this.tmuxPane = env.TMUX_PANE;
+		const tmux = env.TMUX;
+		this.tmuxSocket = tmux?.split(",")[0] || undefined;
 	}
 
 	start(): void {
@@ -147,11 +179,26 @@ export class HeartbeatWriter {
 	}
 
 	/** Record the session this process is on and what it is doing. */
-	update(sessionFile: string | undefined, cwd: string, state: LiveState): void {
-		if (sessionFile) this.sessionFile = sessionFile;
+	update(sessionFile: string | undefined, cwd: string, state: LiveState, now = Date.now()): void {
+		if (sessionFile && sessionFile !== this.sessionFile) {
+			// Time is per session, not per process.
+			this.sessionFile = sessionFile;
+			this.workedMs = 0;
+			this.workStartedAt = undefined;
+		}
 		if (cwd) this.cwd = cwd;
+		if (state === "working" && this.workStartedAt === undefined) this.workStartedAt = now;
+		else if (state !== "working" && this.workStartedAt !== undefined) {
+			this.workedMs += Math.max(0, now - this.workStartedAt);
+			this.workStartedAt = undefined;
+		}
 		this.state = state;
 		this.flush();
+	}
+
+	/** Total work time so far, including the running episode. */
+	duration(now = Date.now()): number {
+		return this.workedMs + (this.workStartedAt === undefined ? 0 : Math.max(0, now - this.workStartedAt));
 	}
 
 	flush(): void {
@@ -164,6 +211,10 @@ export class HeartbeatWriter {
 				state: this.state,
 				updatedAt: Date.now(),
 				startedAt: this.startedAt,
+				workedMs: this.workedMs,
+				workStartedAt: this.workStartedAt,
+				tmuxPane: this.tmuxPane,
+				tmuxSocket: this.tmuxSocket,
 			});
 		} catch {
 			// A missing live directory must never break a turn.
