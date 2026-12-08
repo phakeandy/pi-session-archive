@@ -1,0 +1,43 @@
+{
+	"name": "pi-session-archive",
+	"version": "0.1.0",
+	"description": "Archive pi sessions without deleting them, from a vim-like agent view",
+	"type": "module",
+	"license": "MIT",
+	"author": "phakeandy",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/phakeandy/pi-session-archive.git"
+	},
+	"homepage": "https://github.com/phakeandy/pi-session-archive#readme",
+	"bugs": {
+		"url": "https://github.com/phakeandy/pi-session-archive/issues"
+	},
+	"keywords": [
+		"pi",
+		"pi-extension",
+		"pi-package",
+		"coding-agent",
+		"sessions",
+		"archive",
+		"tui"
+	],
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"files": [
+		"src",
+		"README.md",
+		"CHANGELOG.md"
+	],
+	"scripts": {
+		"test": "node --test test/"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.8.0"
+	}
+}
