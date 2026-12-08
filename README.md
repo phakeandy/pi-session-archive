@@ -76,28 +76,43 @@ status bar are not visible behind it while it is open.
 | `⏎` | open the session (an archived one is restored first, so new turns are not appended to a file the pickers cannot see) |
 | `a` | archive the selected session; on an archived row, restore it |
 | `u` | undo the last archive batch |
-| `ctrl+l` | archive every session in the current scope except the running one (confirmed) |
+| `ctrl+l` | archive every **completed** session in the current scope, behind a confirm |
 | `i` | type a task for a new session (⏎ starts the session with the text in the editor, `esc` cancels) |
 | `/` | filter by title or directory |
 | `s` | newest first / oldest first |
-| `[` `]` | jump to the other group (working list / archive) |
+| `[` `]` | jump to the previous / next group |
 | `tab` | all folders / this folder |
 | `q` `esc` | close (`esc` clears a kept filter first) |
 
-The archive is a pinned window at the bottom of the screen, never more than a
-quarter of the list area, so a long archive cannot push the working list off
-screen. `[`/`]` jump between the two groups. A finished action flashes on the right end of the top border
+Rows are grouped by what the session is doing right now:
+
+| Group | Meaning |
+| --- | --- |
+| `Needs input` | running, idle, waiting for you |
+| `Working` | running, the agent is mid-turn |
+| `Completed` | not running |
+| `Archived` | moved out of the sessions directory |
+
+The archive is a pinned window at the bottom, never more than a quarter of the
+list area, so it cannot push the working set off screen. Archiving a session that
+is still running is refused — its process would keep writing to a file the
+pickers can no longer see.
+
+Live state comes from heartbeats: each running pi with this extension writes
+`<agentDir>/live/<pid>.json` (state, session file, cwd) on every state change and
+every 15 s. Readers drop files whose process is gone, so a crash leaves nothing
+behind. A session running **without** this extension reports as `Completed` —
+which is the honest answer, since nothing is reporting for it. A finished action flashes on the right end of the top border
 (`─ [ Archived 1 · u to undo ] ─`) and expires on its own.
 
 ## Roadmap
 
 - [x] Archive engine: transactional batches, undo journal, safety guards.
 - [x] `/agents` view over `ctx.ui.custom()`: vim keymap, sections, flash, filter.
+- [x] Grouping by live state: needs input / working / completed, via heartbeats.
 - [x] Composer: `i` types a task, ⏎ starts a new session and seeds the real editor
       (so image paste, `@` completion and skill expansion still apply).
 - [ ] Left arrow on an empty editor opens the view.
-- [ ] Live sections via heartbeat files `~/.pi/agent/live/<id>.json`
-      (`agent_start` / `agent_settled` / `ui_prompt_*`), dead pids reaped.
 - [ ] Spawn a session from the composer in tmux / Herdr.
 
 ## Development

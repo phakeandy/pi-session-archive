@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { relativeAge, sectionLayout } from "../src/index.ts";
+import { groupHeights, relativeAge } from "../src/index.ts";
 
 const NOW = Date.parse("2026-12-08T12:00:00Z");
 const ago = (ms: number): string => relativeAge(NOW - ms, NOW);
@@ -24,30 +24,39 @@ test("relative age never goes negative for a future timestamp", () => {
 	assert.equal(relativeAge(NOW + 60_000, NOW), "0s");
 });
 
-test("section layout fills exactly one screen", () => {
-	// rows - fixed(6) - filter should equal what the groups draw between them.
-	for (const rows of [8, 10, 13, 24, 36, 60]) {
-		for (const filter of [false, true]) {
-			for (const [activeCount, archivedCount] of [
-				[0, 0],
-				[5, 0],
-				[0, 5],
-				[5, 1],
-				[5, 40],
-				[200, 40],
-			]) {
-				const layout = sectionLayout({ rows, filter, activeCount, archivedCount });
-				const showsArchive = layout.archivedRows > 0;
-				const groups =
-					(activeCount > 0 ? 1 + layout.activeHeight : 0) +
-					(showsArchive ? 1 + layout.archivedRows + (activeCount > 0 ? 1 : 0) : 0);
-				// Blank rows fill whatever the groups do not use; the groups never
-				// overflow the body and never leave the frame shorter than the screen.
-				assert.equal(layout.body, rows - 6 - (filter ? 1 : 0));
-				assert.ok(groups <= layout.body, `rows=${rows} filter=${filter} ${activeCount}/${archivedCount}`);
-				assert.ok(layout.activeHeight >= 0 && layout.archivedRows >= 0);
-				if (layout.archivedRows > 0) assert.ok(layout.archivedRows <= Math.max(2, Math.ceil(layout.body / 4)));
+test("group heights never overflow the body", () => {
+	// counts are [needs, working, completed, archived]
+	const cases = [
+		[0, 0, 0, 0],
+		[0, 0, 5, 0],
+		[1, 0, 5, 0],
+		[0, 1, 5, 0],
+		[2, 1, 400, 6],
+		[400, 400, 400, 400],
+		[300, 0, 0, 0],
+	];
+	for (const bodies of [1, 2, 4, 6, 10, 18, 30, 60]) {
+		for (const counts of cases) {
+			const { heights } = groupHeights({ body: bodies, counts });
+			const nonEmpty = counts.filter((count) => count > 0).length;
+			const drawn = heights.filter((height, index) => height > 0 && counts[index] > 0).length;
+			const overhead = drawn + Math.max(0, drawn - 1);
+			const used = heights.reduce((sum, height) => sum + height, 0) + overhead;
+			assert.ok(used <= bodies, `body=${bodies} counts=${counts} used=${used} nonEmpty=${nonEmpty}`);
+			for (const [index, height] of heights.entries()) {
+				assert.ok(height <= counts[index], `group ${index} got ${height} of ${counts[index]}`);
 			}
 		}
 	}
+});
+
+test("the archive window stays small next to a long working list", () => {
+	const { heights } = groupHeights({ body: 30, counts: [0, 0, 400, 50] });
+	assert.ok(heights[3] <= Math.max(1, Math.floor(30 / 4)), `archive got ${heights[3]}`);
+	assert.ok(heights[2] >= 20, `completed got ${heights[2]}`);
+});
+
+test("a live group keeps the body when the terminal is short", () => {
+	const { heights } = groupHeights({ body: 4, counts: [2, 1, 300, 9] });
+	assert.ok(heights[0] + heights[1] > 0);
 });

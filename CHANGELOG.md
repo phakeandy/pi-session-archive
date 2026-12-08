@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0] - 2026-12-08
+
+### Added
+
+- Live grouping: `Needs input`, `Working`, `Completed`, `Archived`, driven by
+  `live/<pid>.json` heartbeats written on `session_start` / `agent_start` /
+  `agent_settled` and refreshed every 15 s. Dead, stale and malformed heartbeats
+  are reaped by whoever reads them; a crash leaves nothing behind.
+- The view re-reads heartbeats every 5 s, so another session starting or
+  finishing moves between groups while the list is open.
+- `ctrl+l` now sweeps exactly the completed group, and archiving a session that
+  is still running is refused.
+
+### Changed
+
+- Group row budgets: live groups first, the archive capped at a quarter of the
+  list area, completed takes the rest; nothing overflows the screen.
+
 ## [0.5.0] - 2026-12-08
 
 ### Changed
