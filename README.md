@@ -8,14 +8,19 @@ consistent with every pi surface — `/resume`, `--continue`, `-r` — is to *mo
 the file out of that directory*. That is what this extension does, the same way
 Codex CLI moves rollouts into `~/.codex/archived_sessions/`.
 
-> **Status:** the archive engine is implemented and tested. The agent view (TUI)
-> is in progress — see [Roadmap](#roadmap).
-
 ## Install
 
-Not installable yet: this release ships the tested archive engine only. The
-`/agents` view lands in the next commit and adds the `pi` manifest, after a
-tmux-driven smoke test. Watch the repo, or read [Roadmap](#roadmap).
+```bash
+pi install git:github.com/phakeandy/pi-session-archive
+```
+
+Or run it once without touching `settings.json`:
+
+```bash
+pi -e /path/to/pi-session-archive
+```
+
+Then type `/agents`.
 
 ## Why not an "archived ids" list?
 
@@ -33,7 +38,7 @@ and it is also the fastest: fewer files to parse on every `/resume`.
 ~/.pi/agent/
 ├── sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl        ← active
 ├── session-archive/<encoded-cwd>/<timestamp>_<uuid>.jsonl ← archived (same name)
-└── session-archive-journal.jsonl                          ← audit log + undo stack
+    └── journal.jsonl                                      ← audit log + undo stack
 ```
 
 `session-archive/` is a sibling of `sessions/`, so `rename()` is atomic. Resume
@@ -52,37 +57,34 @@ an archived file directly with `pi --session <path>`, or restore it from the vie
 - **Torn journal tails are tolerated** (a write interrupted by a crash).
 - Refuses files outside the sessions root and non-`.jsonl` paths.
 
-## Keymap (planned, vim-like)
+## Keymap
 
-Following [pi-context-view](https://github.com/dimk90/pi-context-view)'s reading
-of pi's own UI rules: bordered frame, accent cursor without a selection
-background, `j`/`k` navigation, `/` for a real `Input` filter so printable keys
-stay free for actions.
+Following [pi-context-view](https://github.com/dimk90/pi-context-view)'s reading of
+pi's own UI rules: bordered frame, accent cursor without a selection background,
+`j`/`k` navigation, `/` for a real `Input` filter so printable keys stay free for
+actions, and hints that only advertise what the current state allows.
 
 | Key | Action |
 | --- | --- |
 | `j` `k` `↓` `↑` | move |
 | `PgUp`/`PgDn`, `ctrl+u`/`ctrl+d`, `Home`/`End` | page / jump |
-| `⏎` | open the session |
-| `a` | archive the selected session |
+| `⏎` | open the session (an archived one is restored first, so new turns are not appended to a file the pickers cannot see) |
+| `a` | archive the selected session; on an archived row, restore it |
 | `u` | undo the last archive batch |
-| `ctrl+l` | archive every **completed** session (confirmed) |
-| `d` | delete a session (pi's own confirmation, not archive) |
-| `r` | rename |
-| `/` | filter |
-| `s` | cycle sort |
-| `tab` | current folder / all folders |
-| `i` | focus the composer (type a task for a new session) |
-| `c` | copy `pi --session <path>` |
-| `q` `esc` | close |
+| `ctrl+l` | archive every session in the current scope except the running one (confirmed) |
+| `/` | filter by title or directory |
+| `s` | newest first / oldest first |
+| `tab` | all folders / this folder |
+| `q` `esc` | close (`esc` clears a kept filter first) |
 
-Sections are grouped headings inside one list — not a dashboard: `Needs input`,
-`Working`, `Completed`, `Archived`.
+Sections are grouped headings inside one list, not a dashboard: `Sessions`, then
+`Archived`. A finished action flashes on the right end of the top border
+(`─ [ Archived 1 · u to undo ] ─`) and expires on its own.
 
 ## Roadmap
 
 - [x] Archive engine: transactional batches, undo journal, safety guards.
-- [ ] `pi agents` view over `ctx.ui.custom()`, vim keymap, sections, composer.
+- [x] `/agents` view over `ctx.ui.custom()`: vim keymap, sections, flash, filter.
 - [ ] Left arrow on an empty editor opens the view.
 - [ ] Live sections via heartbeat files `~/.pi/agent/live/<id>.json`
       (`agent_start` / `agent_settled` / `ui_prompt_*`), dead pids reaped.
@@ -96,6 +98,17 @@ imports pi itself and is skipped unless the package resolves — point
 
 ```bash
 node --test test/
+```
+
+The TUI is tested by driving a real pi instance, not by asserting strings:
+
+```bash
+# a throwaway agent dir with a handful of copied sessions
+PI_CODING_AGENT_DIR=/tmp/sa/agent pi -e ./pi-session-archive
+# tmux send-keys: a (archive) → list shrinks to 7 and an Archived section appears
+#                 u (undo)    → back to 8, files back under sessions/
+#                 ctrl+l      → "Archive 8 sessions? y confirm" → y → 8 archived
+#                 ⏎ on an archived row → restored on disk, then switched to
 ```
 
 ## License

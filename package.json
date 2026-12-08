@@ -1,6 +1,6 @@
 {
 	"name": "pi-session-archive",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Archive pi sessions without deleting them, from a vim-like agent view",
 	"type": "module",
 	"license": "MIT",
@@ -39,5 +39,10 @@
 	},
 	"devDependencies": {
 		"@earendil-works/pi-coding-agent": "1.8.0"
+	},
+	"pi": {
+		"extensions": [
+			"./src/index.ts"
+		]
 	}
 }

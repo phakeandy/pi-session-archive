@@ -199,7 +199,11 @@ export function undoLastBatch(opts: ArchiveOptions): { batch: string; restored: 
 	const entries = readJournal(opts.journalPath);
 	const batch = lastUndoableBatch(entries);
 	if (!batch) return undefined;
-	const items = entries.filter((e) => e.op === "archive" && e.batch === batch);
+	// A file already put back by hand is not a conflict: skip it, restore the rest.
+	const items = entries
+		.filter((e) => e.op === "archive" && e.batch === batch)
+		.filter((e) => existsSync(e.to) || !existsSync(e.from));
+	if (items.length === 0) return undefined;
 	for (const item of items) {
 		if (!existsSync(item.to)) throw new Error(`archived file is gone: ${item.to}`);
 		if (existsSync(item.from)) throw new Error(`original path is occupied: ${item.from}`);
@@ -237,6 +241,26 @@ export function undoLastBatch(opts: ArchiveOptions): { batch: string; restored: 
 		to: "",
 	});
 	return { batch, restored: items.map((i) => i.from) };
+}
+
+/**
+ * Move one archived file back into the project directory it came from. Used by
+ * single-session restore; whole batches go through undoLastBatch(). Not
+ * journalled: the moved file is self-describing, and undoLastBatch() tolerates
+ * items that are already back.
+ */
+export function restoreFile(file: string, opts: ArchiveOptions): string {
+	const from = resolve(file);
+	if (!isUnder(from, resolve(opts.archiveDir))) throw new Error(`outside archiveDir: ${from}`);
+	if (!from.endsWith(".jsonl")) throw new Error(`not a session file: ${from}`);
+	const to = join(resolve(opts.sessionsDir), basename(dirname(from)), basename(from));
+	if (existsSync(to)) throw new Error(`original path is occupied: ${to}`);
+	assertSameDevice([{ from, to, id: sessionIdFromFile(from) }], opts);
+	mkdirSync(dirname(to), { recursive: true });
+	renameSync(from, to);
+	fsyncDir(dirname(to));
+	fsyncDir(dirname(from));
+	return to;
 }
 
 /** Everything currently archived, newest first. Root-level files (such as a journal) are ignored. */

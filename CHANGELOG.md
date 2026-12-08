@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- `/agents`: a full-page session list over `ctx.ui.custom()` — bordered frame,
+  `j`/`k` navigation, `/` filter on a real `Input`, `tab` scope switch, `s` sort.
+- Archive, restore (single row) and undo the last batch, all from the list.
+- `ctrl+l` archives the whole scope except the running session, behind a confirm.
+- Flash messages on the top border; archived rows are dim and grouped apart.
+- Opening an archived session restores it first, so new turns are not appended to
+  a file the native pickers cannot see.
+- `restoreFile()`; `undoLastBatch()` now tolerates items already restored by hand.
+- Tests: 16 (engine, restore, undo-after-manual-restore, relative age).
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

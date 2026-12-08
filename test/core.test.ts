@@ -18,7 +18,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -27,6 +27,7 @@ import {
 	archiveTarget,
 	listArchived,
 	readJournal,
+	restoreFile,
 	sessionIdFromFile,
 	undoLastBatch,
 } from "../src/core.ts";
@@ -215,4 +216,41 @@ test("session ids come from the filename", () => {
 		"019f3b30-958e-7043-8e10-a2e362147e57",
 	);
 	assert.equal(sessionIdFromFile("/x/weird-name.jsonl"), "weird-name");
+});
+
+test("a single archived session can be restored without the journal", () => {
+	const opts = sandbox("single-restore");
+	const file = fakeSession(join(opts.sessionsDir, "--proj--"), "44444444-4444-4444-4444-444444444444");
+	archiveBatch([file], opts);
+	const archived = join(opts.archiveDir, "--proj--", basename(file));
+	assert.equal(existsSync(file), false);
+
+	const restored = restoreFile(archived, opts);
+	assert.equal(restored, file);
+	assert.equal(existsSync(file), true);
+	assert.equal(existsSync(archived), false);
+});
+
+test("restore refuses a non-archived path and an occupied original", () => {
+	const opts = sandbox("restore-guards");
+	const file = fakeSession(join(opts.sessionsDir, "--proj--"), "55555555-5555-5555-5555-555555555555");
+	assert.throws(() => restoreFile(file, opts), /outside archiveDir/);
+
+	archiveBatch([file], opts);
+	const archived = join(opts.archiveDir, "--proj--", basename(file));
+	writeFileSync(file, "occupied");
+	assert.throws(() => restoreFile(archived, opts), /occupied/);
+});
+
+test("undo still restores the rest after one item was restored by hand", () => {
+	const opts = sandbox("undo-after-manual");
+	const a = fakeSession(join(opts.sessionsDir, "--proj--"), "66666666-6666-6666-6666-666666666666");
+	const b = fakeSession(join(opts.sessionsDir, "--proj--"), "77777777-7777-7777-7777-777777777777");
+	archiveBatch([a, b], opts);
+
+	restoreFile(join(opts.archiveDir, "--proj--", basename(b)), opts);
+	const result = undoLastBatch(opts);
+	assert.deepEqual(result?.restored, [a]);
+	assert.equal(existsSync(a), true);
+	assert.equal(existsSync(b), true);
 });

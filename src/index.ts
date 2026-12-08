@@ -1,0 +1,586 @@
+/**
+ * `/agents` — the archive-first session list.
+ *
+ * Rendering follows the same rules as pi's native selectors and
+ * pi-context-view: a bordered frame, accent cursor without a selection
+ * background, `j`/`k` navigation, `/` for a real `Input` filter so printable
+ * keys stay free for actions, and hints that only advertise what the current
+ * state allows.
+ *
+ * Only this view knows about the archive. Pi's own `/resume`, `--continue` and
+ * `-r` stay consistent because archiving moves the file out of the sessions
+ * directory; see ./core.ts.
+ */
+import { readFile, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
+import {
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type Theme,
+	getAgentDir,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { Input, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
+import {
+	type ArchiveOptions,
+	archiveBatch,
+	listArchived,
+	restoreFile,
+	sessionIdFromFile,
+	undoLastBatch,
+} from "./core.ts";
+
+/** Two-space body indent inside the frame. */
+const BODY = "  ";
+/** Narrowest frame that still keeps the inner padding. */
+const MIN_WIDTH = 30;
+/** One navigable session row. */
+interface SessionRow {
+	path: string;
+	id: string;
+	cwd: string;
+	title: string;
+	modified: number;
+	messages: number;
+	archived: boolean;
+}
+
+/** A titled group of rows. */
+interface Section {
+	label: string;
+	rows: SessionRow[];
+}
+
+/** What the view asks the caller to do once it closes. */
+export type ViewAction = { kind: "switch"; path: string } | undefined;
+
+function archiveOptions(): ArchiveOptions {
+	const archiveDir = join(getAgentDir(), "session-archive");
+	return {
+		sessionsDir: join(getAgentDir(), "sessions"),
+		archiveDir,
+		journalPath: join(archiveDir, "journal.jsonl"),
+	};
+}
+
+function plainText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text: unknown }).text) : ""))
+			.join(" ");
+	}
+	return "";
+}
+
+function sessionTitle(name: string | undefined, firstMessage: string): string {
+	const title = (name ?? "").trim() || firstMessage.replace(/\s+/g, " ").trim();
+	return title.length > 0 ? title : "(empty session)";
+}
+
+/** Compact age: 12s 5m 3h 2d 4w 6mo 1y. */
+export function relativeAge(then: number, now: number): string {
+	const seconds = Math.max(0, Math.round((now - then) / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	const minutes = Math.round(seconds / 60);
+	if (minutes < 60) return `${minutes}m`;
+	const hours = Math.round(minutes / 60);
+	if (hours < 24) return `${hours}h`;
+	const days = Math.round(hours / 24);
+	if (days < 7) return `${days}d`;
+	const weeks = Math.round(days / 7);
+	if (days < 30) return `${weeks}w`;
+	const months = Math.round(days / 30);
+	if (days < 365) return `${months}mo`;
+	return `${Math.round(days / 365)}y`;
+}
+
+/** Pad or clip one plain line to exactly `width` visible columns. */
+function fit(text: string, width: number): string {
+	const current = visibleWidth(text);
+	if (current === width) return text;
+	if (current > width) return truncateToWidth(text, width, "");
+	return text + " ".repeat(width - current);
+}
+
+/** Read one archived session far enough to show it in the list. */
+async function readArchivedRow(path: string): Promise<SessionRow | undefined> {
+	let text: string;
+	try {
+		text = await readFile(path, "utf8");
+	} catch {
+		return undefined;
+	}
+	let cwd = "";
+	let name: string | undefined;
+	let firstMessage = "";
+	let messages = 0;
+	for (const line of text.split("\n")) {
+		if (!line.startsWith("{")) continue;
+		let entry: Record<string, unknown>;
+		try {
+			entry = JSON.parse(line) as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (entry.type === "session") cwd = String(entry.cwd ?? "");
+		else if (entry.type === "session_info") name = typeof entry.name === "string" ? entry.name : undefined;
+		else if (entry.type === "message") {
+			messages++;
+			const message = entry.message as Record<string, unknown> | undefined;
+			if (!firstMessage && message?.role === "user") firstMessage = plainText(message.content);
+		}
+	}
+	const { mtimeMs } = await stat(path);
+	return {
+		path,
+		id: sessionIdFromFile(path),
+		cwd,
+		title: sessionTitle(name, firstMessage),
+		modified: mtimeMs,
+		messages,
+		archived: true,
+	};
+}
+
+/** Everything the view needs from its host. */
+export interface ViewHost {
+	theme: Theme;
+	options: ArchiveOptions;
+	/** Directory of the running session, for the "this folder" scope. */
+	cwd: string;
+	/** File of the running session; never archived by "archive all". */
+	currentPath?: string;
+	terminalRows: () => number;
+	requestRender: () => void;
+	done: (action: ViewAction) => void;
+}
+
+/** One rendered content line; `row` links it to a navigable session. */
+interface Line {
+	text: string;
+	row?: number;
+}
+
+export class AgentView {
+	private readonly host: ViewHost;
+	private readonly filter = new Input({ prompt: "" });
+	private active: SessionRow[] = [];
+	private archived: SessionRow[] = [];
+	private sections: Section[] = [];
+	private flat: SessionRow[] = [];
+	private cursor = 0;
+	private offset = 0;
+	private scope: "all" | "cwd" = "all";
+	private newestFirst = true;
+	private filterText = "";
+	private filtering = false;
+	private loading = true;
+	private flash?: { text: string; until: number };
+	private confirm?: { text: string; run: () => void };
+
+	constructor(host: ViewHost) {
+		this.host = host;
+		void this.reload();
+	}
+
+	// ---------------------------------------------------------------- data
+
+	async reload(): Promise<void> {
+		this.loading = true;
+		this.host.requestRender();
+		try {
+			const infos = await SessionManager.listAll();
+			this.active = infos.map((info) => ({
+				path: info.path,
+				id: info.id,
+				cwd: info.cwd,
+				title: sessionTitle(info.name, info.firstMessage),
+				modified: info.modified.getTime(),
+				messages: info.messageCount,
+				archived: false,
+			}));
+			const archived = await Promise.all(listArchived(this.host.options).map(readArchivedRow));
+			this.archived = archived.filter((row): row is SessionRow => row !== undefined);
+		} catch (error) {
+			this.flashMessage(`Cannot list sessions: ${(error as Error).message}`, true);
+		} finally {
+			this.loading = false;
+		}
+		this.apply();
+		this.host.requestRender();
+	}
+
+	private visibleActive(): SessionRow[] {
+		if (this.scope === "all") return this.active;
+		return this.active.filter((row) => row.cwd === this.host.cwd);
+	}
+
+	private apply(): void {
+		const query = this.filterText.trim().toLowerCase();
+		const matches = (row: SessionRow): boolean =>
+			query.length === 0 ||
+			row.title.toLowerCase().includes(query) ||
+			row.cwd.toLowerCase().includes(query);
+		const order = (a: SessionRow, b: SessionRow): number =>
+			this.newestFirst ? b.modified - a.modified : a.modified - b.modified;
+
+		const active = this.visibleActive().filter(matches).sort(order);
+		const archived = this.archived.filter(matches).sort(order);
+		this.sections = [];
+		if (active.length > 0) this.sections.push({ label: "Sessions", rows: active });
+		if (archived.length > 0) this.sections.push({ label: "Archived", rows: archived });
+		this.flat = this.sections.flatMap((section) => section.rows);
+		this.cursor = Math.max(0, Math.min(this.cursor, this.flat.length - 1));
+	}
+
+	private flashMessage(text: string, isError = false): void {
+		this.flash = { text, until: Date.now() + (isError ? 5000 : 3000) };
+		setTimeout(() => {
+			if (this.flash && this.flash.until <= Date.now()) {
+				this.flash = undefined;
+				this.host.requestRender();
+			}
+		}, isError ? 5000 : 3000);
+	}
+
+	/** Reload without blocking the caller; the view repaints when data lands. */
+	private refresh(): void {
+		void this.reload();
+	}
+
+	// -------------------------------------------------------------- actions
+
+	private selected(): SessionRow | undefined {
+		return this.flat[this.cursor];
+	}
+
+	/** Open a session. An archived one is put back first, so new turns are not
+	 * appended to a file the native pickers cannot see. */
+	private openSelected(): void {
+		const row = this.selected();
+		if (!row) return;
+		let path = row.path;
+		if (row.archived) {
+			try {
+				path = restoreFile(row.path, this.host.options);
+			} catch (error) {
+				this.flashMessage((error as Error).message, true);
+				this.refresh();
+				return;
+			}
+		}
+		this.host.done({ kind: "switch", path });
+	}
+
+	private toggleArchive(): void {
+		const row = this.selected();
+		if (!row) return;
+		try {
+			if (row.archived) {
+				restoreFile(row.path, this.host.options);
+				this.flashMessage("Restored 1 session");
+			} else {
+				archiveBatch([row.path], this.host.options);
+				this.flashMessage("Archived 1 · u to undo");
+			}
+		} catch (error) {
+			this.flashMessage((error as Error).message, true);
+		}
+		this.refresh();
+	}
+
+	/** Every active session except the running one. */
+	private archiveableAll(): SessionRow[] {
+		return this.visibleActive().filter((row) => row.path !== this.host.currentPath);
+	}
+
+	private undo(): void {
+		try {
+			const result = undoLastBatch(this.host.options);
+			if (!result) this.flashMessage("Nothing to undo");
+			else this.flashMessage(`Restored ${result.restored.length} session${result.restored.length === 1 ? "" : "s"}`);
+		} catch (error) {
+			this.flashMessage((error as Error).message, true);
+		}
+		this.refresh();
+	}
+
+	private askArchiveAll(): void {
+		const rows = this.archiveableAll();
+		if (rows.length === 0) {
+			this.flashMessage("Nothing to archive");
+			return;
+		}
+		this.confirm = {
+			text: `Archive ${rows.length} session${rows.length === 1 ? "" : "s"}?`,
+			run: () => {
+				try {
+					archiveBatch(
+						rows.map((row) => row.path),
+						this.host.options,
+					);
+					this.flashMessage(`Archived ${rows.length} · u to undo`);
+				} catch (error) {
+					this.flashMessage((error as Error).message, true);
+				}
+				this.refresh();
+			},
+		};
+	}
+
+	// --------------------------------------------------------------- input
+
+	handleInput(data: string): void {
+		if (this.confirm) {
+			if (matchesKey(data, "y")) {
+				const { run } = this.confirm;
+				this.confirm = undefined;
+				run();
+			} else if (matchesKey(data, Key.escape) || matchesKey(data, "n")) {
+				this.confirm = undefined;
+			}
+			return;
+		}
+
+		if (this.filtering) {
+			if (matchesKey(data, Key.escape)) {
+				this.closeFilter(true);
+			} else if (matchesKey(data, Key.enter)) {
+				this.filtering = false;
+			} else {
+				this.filter.handleInput(data);
+				this.filterText = this.filter.getValue();
+				this.apply();
+			}
+			return;
+		}
+
+		if (matchesKey(data, Key.escape) || matchesKey(data, "q")) {
+			if (this.filterText.length > 0) {
+				this.closeFilter(true);
+				return;
+			}
+			this.host.done(undefined);
+			return;
+		}
+		if (matchesKey(data, Key.up) || matchesKey(data, "k")) this.moveBy(-1);
+		else if (matchesKey(data, Key.down) || matchesKey(data, "j")) this.moveBy(1);
+		else if (matchesKey(data, Key.pageUp) || matchesKey(data, "ctrl+u")) this.moveBy(-this.pageSize());
+		else if (matchesKey(data, Key.pageDown) || matchesKey(data, "ctrl+d")) this.moveBy(this.pageSize());
+		else if (matchesKey(data, Key.home)) this.moveTo(0);
+		else if (matchesKey(data, Key.end)) this.moveTo(this.flat.length - 1);
+		else if (matchesKey(data, Key.enter)) this.openSelected();
+		else if (matchesKey(data, "a")) this.toggleArchive();
+		else if (matchesKey(data, "u")) this.undo();
+		else if (matchesKey(data, "ctrl+l")) this.askArchiveAll();
+		else if (matchesKey(data, "/")) {
+			this.filtering = true;
+			this.filter.setValue(this.filterText);
+		} else if (matchesKey(data, "s")) {
+			this.newestFirst = !this.newestFirst;
+			this.apply();
+		} else if (matchesKey(data, Key.tab)) {
+			this.scope = this.scope === "all" ? "cwd" : "all";
+			this.apply();
+		}
+	}
+
+	private closeFilter(clear: boolean): void {
+		this.filtering = false;
+		if (clear) {
+			this.filterText = "";
+			this.filter.setValue("");
+			this.apply();
+		}
+	}
+
+	private moveBy(delta: number): void {
+		this.moveTo(this.cursor + delta);
+	}
+
+	private moveTo(index: number): void {
+		if (this.flat.length === 0) return;
+		this.cursor = Math.max(0, Math.min(index, this.flat.length - 1));
+	}
+
+	private pageSize(): number {
+		return Math.max(1, Math.floor(this.bodyHeight() / 2));
+	}
+
+	// -------------------------------------------------------------- render
+
+	private bodyHeight(): number {
+		// top border, header, blank, blank, hints, bottom border, plus one row of
+		// slack because the host may reserve a row of its own.
+		const fixed = this.filtering || this.filterText.length > 0 ? 11 : 10;
+		return Math.max(1, this.host.terminalRows() - fixed);
+	}
+
+	private topBorder(width: number): string {
+		const theme = this.host.theme;
+		const flash = this.flash && this.flash.until > Date.now() ? this.flash.text : undefined;
+		if (!flash) return theme.fg("border", `┌${"─".repeat(width - 2)}┐`);
+		const label = ` ${truncateToWidth(flash, Math.max(4, width - 16), "…")} `;
+		const used = visibleWidth(label) + 2;
+		const right = Math.max(2, Math.min(6, width - 4 - used));
+		const left = Math.max(0, width - 4 - used - right);
+		return (
+			theme.fg("border", `┌${"─".repeat(left)}`) +
+			theme.fg("muted", `[${label}]`) +
+			theme.fg("border", `${"─".repeat(right)}┐`)
+		);
+	}
+
+	private line(width: number, text: string): string {
+		return `${this.host.theme.fg("border", "│")} ${fit(text, width - 4)} ${this.host.theme.fg("border", "│")}`;
+	}
+
+	private headerLine(width: number): string {
+		const theme = this.host.theme;
+		const left = `${BODY}${theme.bold("pi agents")}`;
+		const count = this.flat.length;
+		const scope = this.scope === "all" ? "all folders" : basename(this.host.cwd) || "this folder";
+		const right = theme.fg("dim", `${scope} · ${count}`);
+		const gap = Math.max(1, width - 4 - visibleWidth(left) - visibleWidth(right));
+		return `${left}${" ".repeat(gap)}${right}`;
+	}
+
+	private filterLine(width: number): string {
+		const theme = this.host.theme;
+		const prompt = `${BODY}${theme.fg("accent", "/")} `;
+		const room = Math.max(8, width - 4 - visibleWidth(prompt));
+		const rendered = truncateToWidth(this.filter.render(room)[0] ?? "", room, "");
+		return `${prompt}${fit(rendered, room)}`;
+	}
+
+	private hintsLine(width: number): string {
+		if (this.confirm) {
+			const theme = this.host.theme;
+			return `${BODY}${theme.fg("warning", this.confirm.text)} ${theme.fg("dim", "y confirm · n cancel")}`;
+		}
+		const selected = this.selected();
+		const hints: Array<[string, string]> = [
+			["a", selected?.archived ? "restore" : "archive"],
+			["ctrl+l", "archive all"],
+			["u", "undo"],
+			["⏎", "open"],
+			["/", "filter"],
+		];
+		hints.push(["tab", this.scope === "all" ? "this folder" : "all folders"]);
+		const theme = this.host.theme;
+		const left = `${BODY}${hints.map(([key, label]) => `${theme.fg("muted", key)} ${theme.fg("dim", label)}`).join(theme.fg("dim", "  "))}`;
+		const right = theme.fg("dim", "q close");
+		const gap = width - 4 - visibleWidth(left) - visibleWidth(right);
+		if (gap < 1) return left;
+		return `${left}${" ".repeat(gap)}${right}`;
+	}
+
+	private rowLine(row: SessionRow, index: number, width: number, now: number): string {
+		const theme = this.host.theme;
+		const isCursor = index === this.cursor;
+		const marker = isCursor ? "▸" : " ";
+		const age = relativeAge(row.modified, now);
+		const meta = `${age.padStart(3)} ${String(row.messages).padStart(4)}`;
+		const project = this.scope === "all" ? basename(row.cwd) || "—" : "";
+		const right = project.length > 0 ? `${project}  ${meta}` : meta;
+		const leftWidth = Math.max(4, width - 9 - visibleWidth(right));
+		const title = truncateToWidth(row.title, leftWidth, "…");
+		// BODY + marker + space on the left, width-4 is the inner content width.
+		const gap = Math.max(1, width - 8 - visibleWidth(title) - visibleWidth(right));
+		const styledTitle = row.archived
+			? theme.fg("dim", title)
+			: isCursor
+				? theme.fg("accent", title)
+				: theme.fg("text", title);
+		const styledMarker = isCursor ? theme.fg("accent", marker) : theme.fg("dim", marker);
+		const styledRight = isCursor ? theme.fg("muted", right) : theme.fg("dim", right);
+		return `${BODY}${styledMarker} ${styledTitle}${" ".repeat(gap)}${styledRight}`;
+	}
+
+	private contentLines(width: number): Line[] {
+		const theme = this.host.theme;
+		const now = Date.now();
+		const lines: Line[] = [];
+		if (this.loading && this.flat.length === 0) {
+			lines.push({ text: `${BODY}${theme.fg("dim", "loading sessions…")}` });
+			return lines;
+		}
+		if (this.flat.length === 0) {
+			lines.push({
+				text: `${BODY}${theme.fg("dim", this.filterText.length > 0 ? "no session matches the filter" : "no sessions here")}`,
+			});
+			return lines;
+		}
+		let index = 0;
+		for (const [sectionIndex, section] of this.sections.entries()) {
+			if (sectionIndex > 0) lines.push({ text: "" });
+			const heading = `${BODY}${theme.fg("muted", section.label.toUpperCase())} ${theme.fg("dim", String(section.rows.length))}`;
+			lines.push({ text: heading });
+			for (const row of section.rows) {
+				lines.push({ text: this.rowLine(row, index, width, now), row: index });
+				index++;
+			}
+		}
+		return lines;
+	}
+
+	render(width: number): string[] {
+		const theme = this.host.theme;
+		const safeWidth = Math.max(MIN_WIDTH, width);
+		const lines = this.contentLines(safeWidth);
+		const height = this.bodyHeight();
+
+		const cursorLine = lines.findIndex((line) => line.row === this.cursor);
+		if (cursorLine >= 0) {
+			if (cursorLine < this.offset) this.offset = cursorLine;
+			else if (cursorLine >= this.offset + height) this.offset = cursorLine - height + 1;
+		}
+		this.offset = Math.max(0, Math.min(this.offset, Math.max(0, lines.length - height)));
+
+		const out: string[] = [this.topBorder(safeWidth)];
+		out.push(this.line(safeWidth, this.headerLine(safeWidth)));
+		if (this.filtering || this.filterText.length > 0) out.push(this.line(safeWidth, this.filterLine(safeWidth)));
+		out.push(this.line(safeWidth, ""));
+		for (let i = 0; i < height; i++) {
+			const text = lines[this.offset + i]?.text ?? "";
+			out.push(this.line(safeWidth, text));
+		}
+		out.push(this.line(safeWidth, ""));
+		out.push(this.line(safeWidth, this.hintsLine(safeWidth)));
+		out.push(theme.fg("border", `└${"─".repeat(safeWidth - 2)}┘`));
+		return out;
+	}
+}
+
+export default function sessionArchive(pi: ExtensionAPI): void {
+	pi.registerCommand("agents", {
+		description: "Session list with archiving",
+		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			const currentPath = ctx.sessionManager.getSessionFile();
+			const action = await ctx.ui.custom<ViewAction>((tui, theme, _keybindings, done) => {
+				const view = new AgentView({
+					theme,
+					options: archiveOptions(),
+					cwd: ctx.sessionManager.getCwd(),
+					currentPath,
+					terminalRows: () => tui.terminal.rows,
+					requestRender: () => tui.requestRender(),
+					done,
+				});
+				return {
+					render: (width: number) => view.render(width),
+					invalidate: () => {},
+					handleInput: (data: string) => {
+						view.handleInput(data);
+						tui.requestRender();
+					},
+				};
+			});
+			if (action?.kind === "switch" && action.path !== currentPath) {
+				await ctx.switchSession(action.path);
+			}
+		},
+	});
+}
