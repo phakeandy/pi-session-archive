@@ -1,5 +1,48 @@
 # Changelog
 
+## [1.0.0] - 2026-12-08
+
+First public release.
+
+A vim-like `/agents` view that archives pi sessions by moving their files out of
+the sessions directory, so `/resume`, `--continue` and `-r` stay consistent, and
+nothing is ever deleted.
+
+**Sections**
+
+- `Working` — the agent is mid-turn right now; shows how long it has been working
+  (`12s`, `3m12s`, `1h04m`, `2d3h`), accumulated across turns.
+- `Completed` — everything that is not running.
+- `Archived` — folded to one header line, unfolded with `]`.
+
+Sections come from per-process heartbeats (`<agentDir>/live/<pid>.json`), refreshed
+on every state change and every 15 s; files left by a crash are reaped by the next
+reader.
+
+**Actions**
+
+- `a` archive / restore one session, `ctrl+l` archive every completed session
+  (confirmed), `u` undo the last batch.
+- `⏎` opens a session; on a working one it switches your tmux client to the pane
+  that owns it, because a second pi would only see the file as it was when it
+  opened. Outside tmux it refuses rather than showing a stale copy.
+- `/` filters, `s` sorts, `[`/`]` jump sections, `tab` switches folder scope
+  (starts on the current folder), `i` starts a new session from a one-line task.
+
+**Speed**
+
+`SessionManager.listAll()` re-parses every session file on every call (~900 ms for
+470 sessions). The view keeps its own index — same parse, cached per file by size
+and mtime, persisted to `session-archive/index.json`, warmed in the background at
+session start — so opening it costs ~10 ms.
+
+**Safety**
+
+Every move is preflighted (source exists, target free, same device), all-or-nothing
+with rollback, refuses cross-device moves, and is journalled to
+`session-archive/journal.jsonl` for undo. The archive is self-describing: even
+without the journal, `mv` the file back and nothing is gone.
+
 ## [0.7.0] - 2026-12-08
 
 ### Changed
